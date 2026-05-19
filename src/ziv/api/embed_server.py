@@ -2,20 +2,21 @@
 
 from contextlib import asynccontextmanager
 import logging
-import os
 from typing import Annotated
 
 from fastapi import Body, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, ConfigDict
 
-from .embedder import LightEmbedder
+from ziv.api.embedder import LightEmbedder
+from ziv.utils.config_utils import load_global_config
 
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "embedder-fast-onnx"
-ZIV_HOME = os.path.join(os.path.expanduser("~"), ".ziv")
-MODEL_DIR = os.path.join(ZIV_HOME, "models", MODEL_NAME)
+CONFIG = load_global_config(repair=False)
+MODEL_NAME = CONFIG["default_model"]
+MODEL_DIR = CONFIG["installed_models"][MODEL_NAME]["path"]
+MODEL_DIM = CONFIG["installed_models"][MODEL_NAME]["embedding_dim"]
 
 
 class QueryRequest(BaseModel):
@@ -42,6 +43,7 @@ class HealthResponse(BaseModel):
     status: str
     model_status: str
     model_name: str
+    model_dim: int
 
 
 class ModelContainer:
@@ -125,4 +127,5 @@ def health() -> HealthResponse:
         status="ok",
         model_status=container.status,
         model_name=MODEL_NAME,
+        model_dim=MODEL_DIM
     )
