@@ -31,6 +31,14 @@ jobs:
           {
             echo "### Python ${{ matrix.python-version }}"
 
+            if uv venv --python "${{ matrix.python-version }}" .venv > venv.log 2>&1 && source .venv/bin/activate; then
+              echo "- **Virtual Environment Setup:** ✅ Passed"
+            else
+              echo "- **Virtual Environment Setup:** ❌ Failed"
+              echo '```text'; tail -n 35 venv.log; echo '```'
+              exit 1
+            fi
+
             if uv build > build.log 2>&1; then
               echo "- **Package Build:** ✅ Passed"
             else
@@ -39,7 +47,7 @@ jobs:
               exit 1
             fi
             
-            if uv pip install --system dist/*.whl > install.log 2>&1; then
+            if uv pip install dist/*.whl > install.log 2>&1; then
               echo "- **Wheel & Dependency Install:** ✅ Passed"
             else
               echo "- **Wheel & Dependency Install:** ❌ Failed"
