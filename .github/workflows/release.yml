@@ -15,8 +15,8 @@ jobs:
     needs: ci
     if: needs.ci.result == 'success'
     environment:
-      name: testpypi
-      url: https://test.pypi.org/project/ziv/
+      name: pypi
+      url: https://pypi.org/project/ziv/
     permissions:
       id-token: write # PyPI Trusted Publishing
       contents: write # GitHub Release creation
@@ -63,7 +63,7 @@ jobs:
         continue-on-error: true
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          repository-url: https://test.pypi.org/legacy/
+          repository-url: https://pypi.org/legacy/
 
       - name: Create GitHub Release
         id: gh_release
@@ -78,7 +78,6 @@ jobs:
           fi
           gh release create "${GITHUB_REF_NAME}" "${ASSETS[@]}" \
             --title "Ziv ${GITHUB_REF_NAME}" \
-            --draft \
             --generate-notes
 
       - name: Generate deployment-report.md
