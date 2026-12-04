@@ -1,0 +1,115 @@
+name: Ziv CD - PyPI & GitHub Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  ci:
+    name: Run CI Gate
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Publish & Generate Deployment Report
+    runs-on: ubuntu-latest
+    needs: ci
+    if: needs.ci.result == 'success'
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ziv/
+    permissions:
+      id-token: write # PyPI Trusted Publishing
+      contents: write # GitHub Release creation
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.13"
+
+      - name: Validate tag vs pyproject.toml
+        id: version_check
+        continue-on-error: true
+        run: |
+          TOML_VER=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          echo "toml_ver=$TOML_VER" >> "$GITHUB_OUTPUT"
+          echo "tag_ver=$TAG_VER" >> "$GITHUB_OUTPUT"
+          if [ "$TOML_VER" != "$TAG_VER" ]; then
+            echo "Mismatch: tag is '$TAG_VER' but pyproject.toml version is '$TOML_VER'"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        id: build
+        if: steps.version_check.outcome == 'success'
+        continue-on-error: true
+        run: uv build
+
+      - name: Download compatibility report from CI
+        id: get_report
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: compatibility-report
+
+      - name: Publish to PyPI
+        id: pypi
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://pypi.org/legacy/
+
+      - name: Create GitHub Release
+        id: gh_release
+        if: steps.pypi.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ASSETS=(dist/*)
+          if [ -f "compatibility-report.md" ]; then
+            ASSETS+=("compatibility-report.md")
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${ASSETS[@]}" \
+            --title "Ziv ${GITHUB_REF_NAME}" \
+            --generate-notes
+
+      - name: Generate deployment-report.md
+        if: always()
+        run: |
+          {
+            echo "# Ziv Deployment Report"
+            echo ""
+            echo "| Stage | Status |"
+            echo "| :--- | :--- |"
+            echo "| **Tag vs TOML (\`${{ steps.version_check.outputs.tag_ver }}\` == \`${{ steps.version_check.outputs.toml_ver }}\`)** | \`${{ steps.version_check.outcome }}\`"
+            echo "| **Build (\`uv build\`)** | \`${{ steps.build.outcome }}\` |"
+            echo "| **PyPI Publish** | \`${{ steps.pypi.outcome }}\` |"
+            echo "| **GitHub Release** | \`${{ steps.gh_release.outcome }}\` |"
+            echo ""
+            echo "- **PyPI URL:** https://pypi.org/project/ziv/${{ steps.version_check.outputs.tag_ver }}/"
+            echo "- **GitHub Release:** https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+          } > deployment-report.md
+          cat deployment-report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload deployment-report.md
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-report
+          path: deployment-report.md
+          retention-days: 30
+
+      - name: Fail job if any deployment step failed
+        if: |
+          steps.version_check.outcome == 'failure' ||
+          steps.build.outcome == 'failure' ||
+          steps.pypi.outcome == 'failure' ||
+          steps.gh_release.outcome == 'failure'
+        run: exit 1
