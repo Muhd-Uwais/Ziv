@@ -94,7 +94,7 @@ jobs:
         run: |
           TOML_VER=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
           {
-            echo "# ziv CI Compatibility Report"
+            echo "# Ziv CI Compatibility Report"
             echo "- **pyproject.toml(ziv) Version:** \`$TOML_VER\`"
             echo "- **Git Ref:** \`${{ github.ref_name }}\`"
             echo "- **Commit:** \`${{ github.sha }}\`"
