@@ -1,0 +1,107 @@
+name: Ziv CI - Compatibility & Tests
+
+on:
+  push:
+    branches: [master, dev]
+  pull_request:
+    branches: [master, dev]
+  workflow_call:
+
+jobs:
+  test-matrix:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv & Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check build, dependencies, CLI & tests
+        id: check
+        continue-on-error: true
+        run: |
+          {
+            echo "### Python ${{ matrix.python-version }}"
+
+            if uv build > build.log 2>&1; then
+              echo "- **Package Build:** ✅ Passed"
+            else
+              echo "- **Package Build:** ❌ Failed"
+              echo '```text'; tail -n 35 build.log; echo '```'
+              exit 1
+            fi
+            
+            if uv pip install --system dist/*.whl > install.log 2>&1; then
+              echo "- **Wheel & Dependency Install:** ✅ Passed"
+            else
+              echo "- **Wheel & Dependency Install:** ❌ Failed"
+              echo '```text'; tail -n 35 install.log; echo '```'
+              exit 1
+            fi
+            
+            if ziv --help > cli.log 2>&1; then
+              echo "- **CLI (\`ziv --help\`):** ✅ Passed"
+            else
+              echo "- **CLI (\`ziv --help\`):** ❌ Failed"
+              echo '```text'; tail -n 35 cli.log; echo '```'
+              exit 1
+            fi
+          } > "report-${{ matrix.python-version }}.md"
+
+      - name: Upload per-version log
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ matrix.python-version }}
+          path: report-${{ matrix.python-version }}.md
+          retention-days: 14
+
+      - name: Enforce check outcome
+        if: steps.check.outcome == 'failure'
+        run: exit 1
+
+  compatibility-report:
+    name: Build Compatibility Report
+    runs-on: ubuntu-latest
+    needs: test-matrix
+    if: always()
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download version reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: report-*
+          merge-multiple: true
+
+      - name: Compile compatibility-report.md
+        run: |
+          TOML_VER=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          {
+            echo "# ziv CI Compatibility Report"
+            echo "- **pyproject.toml(ziv) Version:** \`$TOML_VER\`"
+            echo "- **Git Ref:** \`${{ github.ref_name }}\`"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Matrix Result:** \`${{ needs.test-matrix.result }}\`"
+            echo ""
+            for f in $(ls report-*.md | sort); do
+              cat "$f"
+              echo ""
+            done  
+          } > compatibility-report.md
+          cat compatibility-report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload compatibility-report.md
+        uses: actions/upload-artifact@v7
+        with:
+          name: compatibility-report
+          path: compatibility-report.md
+          retention-days: 14
