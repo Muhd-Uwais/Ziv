@@ -9,7 +9,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/ziv?color=blue&label=pypi)](https://pypi.org/project/ziv/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green)](LICENSE)
-[![Status](https://img.shields.io/badge/status-beta-yellow)]()
+[![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
 
 </div>
@@ -409,11 +409,12 @@ A code-aware model is the top priority for version 0.4.0 and will significantly 
 
 ## Roadmap
 
-| Version    | Status           | Focus                                                               |
-| ---------- | ---------------- | ------------------------------------------------------------------- |
-| **0.3.0**  | ✅ Current (Beta) | FAISS retrieval, ONNX model, incremental indexing, improved CLI     |
-| **0.4.0**  | 🔜 Next           | Code-aware embedding model + AST-based chunking for better accuracy |
-| **0.5.0+** | 🔜 Planned        | Multi-language support, Rust-based performance improvements         |
+| Version    | Status            | Focus                                                              |
+| ---------- | ----------------  | -------------------------------------------------------------------|
+| **0.3.0**  | ✅ Current (Beta) | FAISS retrieval, ONNX model, incremental indexing, improved CLI    |
+| **0.4.0**  | 🔜 Next           | Code-aware embedding model                                         |
+| **0.4.1**  | 🔜 Soon           | AST-based chunking for better accuracy                             |
+| **0.5.0+** | 🔜 Planned        | Multi-language support, Rust-based performance improvements        |
 
 The primary goal of 0.4.0 is replacing the general-purpose model with a code-aware one and switching from line-based chunking to AST-level parsing — this is expected to significantly improve retrieval quality.
 
