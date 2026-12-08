@@ -429,3 +429,40 @@ def index_config(model: str, dim: int, chunk_count: int, file_count: int) -> Non
     _write_config(path / "index_config.json", config)
     logger.info(
         "Updated project index config for model '%s' (%d chunks).", model, chunk_count)
+
+
+def resolve_server_model(model: str | None = None) -> dict[str, Any]:
+    """
+    Validate and return metadata for the requested model override,
+    or fall back to default_model when model is None.
+    """
+    data = load_global_config()
+    installed = data.get("installed_models", {})
+
+    if model is not None:
+        canonical = MODEL_ALIASES.get(model, model)
+        if canonical not in MODEL_REGISTRY and canonical not in installed:
+            available = ", ".join(MODEL_REGISTRY.keys())
+            raise ZivModelNotFound(
+                f"Unknown model '{model}'. Available models: {available}"
+            )
+        if canonical not in installed:
+            raise ZivModelNotFound(
+                f"Model '{canonical}' is not installed. "
+                f"Run 'ziv model install {canonical}' first."
+            )
+    else:
+        canonical = data.get("default_model")
+        if not canonical or canonical not in installed:
+            raise ZivModelNotFound(
+                "No installed default model found. "
+                "Run 'ziv model install <model>' first."
+            )
+    meta = installed[canonical]
+    if not _has_required_files(Path(meta["path"])):
+        raise ZivModelNotFound(
+            f"Model '{canonical}' files are missing or incomplete on disk. "
+            f"Run 'ziv model install {canonical} --force'."
+        )
+
+    return meta

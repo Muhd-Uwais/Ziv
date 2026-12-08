@@ -124,15 +124,27 @@ def _build_subprocess_kwargs(log_file) -> dict[str, Any]:
     return kwargs
 
 
-def start_server(port: int | None = None) -> None:
+def start_server(port: int | None = None, model_name: str | None = None) -> None:
     """Start the embedding server in the background."""
     ZIV_HOME.mkdir(parents=True, exist_ok=True)
 
-    is_alive, pid, _ = get_server_status()
+    is_alive, pid, health = get_server_status()
     if is_alive:
         _, _, url = _read_instance()
+        running_model = (health or {}).get("model_name")
+        if model_name and running_model and running_model != model_name:
+            console.print(
+                f"[bold yellow]⚠️  Server is already running (PID: {pid}) "
+                f"with model [cyan]{running_model}[/cyan].[/bold yellow]\n"
+                f"Run [cyan]ziv stop[/cyan] first to switch to [cyan]{model_name}[/cyan]."
+            )
+            return
+
         console.print(
-            f"[yellow]ℹ️  Server already running (PID: {pid}) at {url}[/yellow]")
+            f"[yellow]ℹ️  Server already running (PID: {pid}) at {url}"
+            + (f" ([cyan]{running_model}[/cyan])" if running_model else "")
+            + "[/yellow]"
+        )
         return
 
     _remove_instance_file()
@@ -149,11 +161,17 @@ def start_server(port: int | None = None) -> None:
         resolved_port = port
 
     server_url = f"http://{SERVER_HOST}:{resolved_port}/"
+    env = os.environ.copy()
+    if model_name:
+        env["ZIV_SERVER_MODEL"] = model_name
+    else:
+        env.pop("ZIV_SERVER_MODEL", None)
 
     with LOG_FILE.open("a", encoding="utf-8") as log_file:
         try:
+            label = f" ({model_name})" if model_name else ""
             with console.status(
-                "[bold green]Starting AI Embedding Server...[/bold green]",
+                f"[bold green]Starting AI Embedding Server{label}...[/bold green]",
                 spinner="arc",
             ):
                 process = subprocess.Popen(
@@ -165,6 +183,7 @@ def start_server(port: int | None = None) -> None:
                         "--port",
                         str(resolved_port),
                     ],
+                    env=env,
                     **_build_subprocess_kwargs(log_file),
                 )
 

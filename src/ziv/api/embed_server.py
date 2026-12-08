@@ -1,22 +1,60 @@
 """FastAPI service for lightweight text embedding."""
 
-from contextlib import asynccontextmanager
 import logging
+import os
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Body, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, ConfigDict
 
 from ziv.api.embedder import LightEmbedder
-from ziv.utils.config_utils import load_global_config
+from ziv.utils.config_utils import resolve_server_model
 
 
 logger = logging.getLogger(__name__)
 
-CONFIG = load_global_config(repair=False)
-MODEL_NAME = CONFIG["default_model"]
-MODEL_DIR = CONFIG["installed_models"][MODEL_NAME]["path"]
-MODEL_DIM = CONFIG["installed_models"][MODEL_NAME]["embedding_dim"]
+
+class ModelContainer:
+    """Holds the shared embedding model instance."""
+
+    def __init__(self) -> None:
+        self.model: LightEmbedder | None = None
+        self.status: str = "initializing"
+        self.model_name: str = ""
+        self.model_dir: str = ""
+        self.model_dim: int = 0
+
+    def load(self) -> None:
+        """Resolve and Load the embedding model into memory once at startup."""
+        override_model = os.getenv("ZIV_SERVER_MODEL") or None
+        model_meta = resolve_server_model(override_model)
+
+        self.model_name = model_meta["model"]
+        self.model_dir = model_meta["path"]
+        self.model_dim = model_meta["embedding_dim"]
+
+        logger.info("Loading model '%s' from %s", self.model_name, self.model_dir)
+        self.model = LightEmbedder(self.model_dir)
+        self.status = "Ready"
+        logger.info("Model '%s' ready (dim=%d)", self.model_name, self.model_dim)
+
+    def unload(self) -> None:
+        """Release model reference during shutdown."""
+        self.model = None
+        self.status = "stopped"
+
+    def get_model(self) -> LightEmbedder:
+        """Return the loaded model or raise a 503 error."""
+        if self.model is None or self.status != "Ready":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Model not ready: {self.status}"
+            )
+        return self.model
+
+
+container = ModelContainer()
 
 
 class QueryRequest(BaseModel):
@@ -44,38 +82,6 @@ class HealthResponse(BaseModel):
     model_status: str
     model_name: str
     model_dim: int
-
-
-class ModelContainer:
-    """Holds the shared embedding model instance."""
-
-    def __init__(self) -> None:
-        self.model: LightEmbedder | None = None
-        self.status: str = "initializing"
-
-    def load(self) -> None:
-        """Load the embedding model into memory once at startup."""
-        logger.info("Loading model from %s", MODEL_DIR)
-        self.model = LightEmbedder(MODEL_DIR)
-        self.status = "Ready"
-        logger.info("Model ready")
-
-    def unload(self) -> None:
-        """Release model reference during shutdown."""
-        self.model = None
-        self.status = "stopped"
-
-    def get_model(self) -> LightEmbedder:
-        """Return the loaded model or raise a 503 error."""
-        if self.model is None or self.status != "Ready":
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Model not ready: {self.status}"
-            )
-        return self.model
-
-
-container = ModelContainer()
 
 
 @asynccontextmanager
@@ -126,6 +132,6 @@ def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
         model_status=container.status,
-        model_name=MODEL_NAME,
-        model_dim=MODEL_DIM
+        model_name=container.model_name,
+        model_dim=container.model_dim,
     )
