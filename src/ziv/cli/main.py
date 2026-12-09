@@ -13,6 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ziv.cli.model import ModelIdentifier, model_app
+from ziv.cli.config import config_app
 from ziv.utils.cli_utils import (
     VerboseOption,
     console,
@@ -58,6 +59,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(model_app, name="model")
+app.add_typer(config_app, name="config")
 
 
 def _get_version() -> str:
@@ -258,8 +260,8 @@ def search(
     ],
     limit: Annotated[
         int,
-        typer.Option("--limit", "-l", min=1,
-                     help="Maximum number of results to display."),
+        typer.Option("--limit", "-l", min=1, max=15,
+                     help="Results to display (1-15)."),
     ] = 3,
     verbose: VerboseOption = False,
 ) -> None:

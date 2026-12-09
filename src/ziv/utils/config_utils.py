@@ -47,6 +47,9 @@ REQUIRED_PROJECT_FIELDS = {
     "embedding_dim",
 }
 
+MIN_TOPK = 1
+MAX_TOPK = 15
+
 
 def _default_global_config() -> dict[str, Any]:
     """Return a fresh default global configuration dictionary."""
@@ -466,3 +469,29 @@ def resolve_server_model(model: str | None = None) -> dict[str, Any]:
         )
 
     return meta
+
+
+def set_default_topk(topk: int) -> int:
+    """Validate and persist default_topk_search (1–15) in ~/.ziv/config.json."""
+    if isinstance(topk, bool) or not isinstance(topk, int) or not (MIN_TOPK <= topk <= MAX_TOPK):
+        raise ZivConfigError(
+            f"default_topk_search must be an integer between {MIN_TOPK} and {MAX_TOPK}, got {topk!r}."
+        )
+
+    data = load_global_config()
+    if data.get("default_topk_search") == topk:
+        logger.info("default_topk_search is already set to %d.", topk)
+        return topk
+
+    data["default_topk_search"] = topk
+    _write_config(GLOBAL_CONFIG_PATH, data)
+    logger.info("Updated default_topk_search to %d.", topk)
+    return topk
+
+
+def reset_global_config() -> dict[str, Any]:
+    """Reset ~/.ziv/config.json to defaults and re-sync any valid models on disk."""
+    data, _ = _sync_installed_models(_default_global_config())
+    _write_config(GLOBAL_CONFIG_PATH, data)
+    logger.info("Reset global config at %s to defaults.", GLOBAL_CONFIG_PATH)
+    return data
