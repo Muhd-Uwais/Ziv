@@ -14,14 +14,6 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from ziv.core.downloader import (
-    download_model,
-    is_model_installed,
-    resolve_model,
-)
-from ziv.core.model_registry import MODEL_ALIASES
-from ziv.core.remover import remove_model as core_remove_model
-from ziv.utils import config_utils
 from ziv.utils.cli_utils import (
     VerboseOption,
     console,
@@ -30,7 +22,6 @@ from ziv.utils.cli_utils import (
     print_success,
     print_warning,
 )
-from ziv.utils.config_utils import set_default_model
 from ziv.utils.errors import (
     ZivConfigError,
     ZivDefaultModelError,
@@ -67,6 +58,9 @@ def list_models(
     verbose: VerboseOption = False,
 ) -> None:
     """List installed models, active default, and disk readiness."""
+    from ziv.utils import config_utils
+    from ziv.core.remover import is_model_installed
+
     try:
         config = config_utils.load_global_config()
     except ZivConfigError as exc:
@@ -171,6 +165,10 @@ def model_info(
     verbose: VerboseOption = False,
 ) -> None:
     """Show metadata, readiness, and local path for an installed model."""
+    from ziv.utils import config_utils
+    from ziv.core.remover import is_model_installed
+    from ziv.core.model_registry import MODEL_ALIASES
+
     try:
         config = config_utils.load_global_config()
     except ZivConfigError as exc:
@@ -287,6 +285,9 @@ def install_model(
     verbose: VerboseOption = False,
 ) -> None:
     """Download and register a model in ~/.ziv/models/ and config.json."""
+    from ziv.core.downloader import download_model, resolve_model
+    from ziv.core.remover import is_model_installed
+
     try:
         spec = resolve_model(name)
     except ZivModelNotFound as exc:
@@ -368,6 +369,8 @@ def use_model(
     verbose: VerboseOption = False,
 ) -> None:
     """Switch the active default embedding model in ~/.ziv/config.json."""
+    from ziv.utils.config_utils import set_default_model
+
     try:
         model = set_default_model(name)
     except ZivModelNotFound as exc:
@@ -399,6 +402,8 @@ def remove_model_cmd(
     verbose: VerboseOption = False,
 ) -> None:
     """Delete an installed model directory and remove it from config.json."""
+    from ziv.core.remover import remove_model as core_remove_model
+
     try:
         with console.status(f"[cyan]Removing model '{name}'...[/cyan]"):
             result = core_remove_model(name, force=force)

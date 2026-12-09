@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import time
-from importlib.metadata import version
 from typing import Annotated, Literal, Optional
 
 import typer
@@ -13,16 +12,7 @@ from rich import box
 from rich.panel import Panel
 from rich.table import Table
 
-from ziv.api.process_manager import (
-    get_server_status,
-    read_instance,
-    start_server,
-    stop_server,
-)
-from ziv.cli.feedback import launch_feedback
 from ziv.cli.model import ModelIdentifier, model_app
-from ziv.pipelines.index_builder import BuildIndex
-from ziv.pipelines.retriever import Retriever
 from ziv.utils.cli_utils import (
     VerboseOption,
     console,
@@ -32,7 +22,6 @@ from ziv.utils.cli_utils import (
     print_warning,
     setup_logging,
 )
-from ziv.utils.config_utils import resolve_server_model
 from ziv.utils.errors import (
     ZivConfigError,
     ZivError,
@@ -58,11 +47,6 @@ BatchSizeOption = Annotated[
     ),
 ]
 
-try:
-    VERSION = version("ziv")
-except Exception:
-    VERSION = "0.4.0"
-
 app = typer.Typer(
     context_settings={"help_option_names": ["--help", "-h"]},
     add_completion=True,
@@ -76,10 +60,19 @@ app = typer.Typer(
 app.add_typer(model_app, name="model")
 
 
+def _get_version() -> str:
+    from importlib.metadata import version
+
+    try:
+        return version("ziv")
+    except Exception:
+        return "0.4.0"
+
+
 def _version_callback(value: bool) -> None:
     if value:
         console.print(
-            f"[bold cyan]ziv[/bold cyan] version [green]{VERSION}[/green]")
+            f"[bold cyan]ziv[/bold cyan] version [green]{_get_version()}[/green]")
         raise typer.Exit()
 
 
@@ -152,6 +145,9 @@ def start(
     verbose: VerboseOption = False,
 ) -> None:
     """Start the background embedding server."""
+    from ziv.api.process_manager import start_server
+    from ziv.utils.config_utils import resolve_server_model
+
     try:
         model_meta = resolve_server_model(model)
     except (ZivModelNotFound, ZivConfigError) as exc:
@@ -229,6 +225,8 @@ def build_index(
     verbose: VerboseOption = False,
 ) -> None:
     """Build or rebuild the semantic search index for a codebase."""
+    from ziv.pipelines.index_builder import BuildIndex
+
     try:
         indexer = BuildIndex()
         indexer.build_index(root_path=path, batch_size=batch_size)
@@ -266,6 +264,8 @@ def search(
     verbose: VerboseOption = False,
 ) -> None:
     """Search the indexed codebase with a natural language query."""
+    from ziv.pipelines.retriever import Retriever
+
     try:
         retriever = Retriever()
         results = retriever.search(query, limit)
@@ -351,6 +351,8 @@ def search(
 )
 def stop(verbose: VerboseOption = False) -> None:
     """Stop the running background embedding server."""
+    from ziv.api.process_manager import stop_server
+
     try:
         with console.status("[cyan]Stopping embedding server...[/cyan]", spinner="bouncingBall"):
             result = stop_server()
@@ -382,6 +384,8 @@ def stop(verbose: VerboseOption = False) -> None:
 )
 def status(verbose: VerboseOption = False) -> None:
     """Display process liveness, endpoint URL, and model readiness."""
+    from ziv.api.process_manager import get_server_status, read_instance
+
     is_alive, pid, api_data = get_server_status()
     _, _, url = read_instance()
 
@@ -438,7 +442,9 @@ def status(verbose: VerboseOption = False) -> None:
 )
 def feedback(verbose: VerboseOption = False) -> None:
     """Launch the local feedback web form in your default browser."""
-    launch_feedback(version=VERSION)
+    from ziv.cli.feedback import launch_feedback
+
+    launch_feedback(version=_get_version())
 
 
 def run_cli() -> None:
@@ -449,8 +455,12 @@ def run_cli() -> None:
     finally:
         if not any(key.endswith("_COMPLETE") for key in os.environ):
             duration = time.perf_counter() - start_time
-            console.print(
-                f"\n[dim]✨ Finished in [white]{duration:.2f}s[/white][/dim]")
+            try:
+                console.print(
+                    f"\n[dim]✨ Finished in [white]{duration:.2f}s[/white][/dim]")
+            except UnicodeEncodeError:
+                console.print(
+                    f"\n[dim]* Finished in [white]{duration:.2f}s[/white][/dim]")
 
 
 if __name__ == "__main__":
