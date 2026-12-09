@@ -17,6 +17,35 @@ class ZivServerUnavailable(ZivError):
     """Server is not started or unreachable."""
 
 
+class ZivServerAlreadyRunningError(ZivError):
+    """Raised when attempting to start a server while one is already active."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        pid: int | None = None,
+        url: str | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.pid = pid
+        self.url = url
+        self.model_name = model_name
+
+
+class ZivPortInUseError(ZivError):
+    """Raised when the requested TCP port is already bound."""
+
+
+class ZivServerStartError(ZivError):
+    """Raised when the background embedding server fails to start or become ready."""
+
+
+class ZivServerStopError(ZivError):
+    """Raised when the background embedding server cannot be terminated."""
+
+
 # ── Model related errors ───────
 class ZivDownloadError(ZivError, RuntimeError):
     """Raised when model download fails."""
@@ -45,6 +74,25 @@ class ZivModelRemovalError(ZivError, RuntimeError):
 # ── Index errors ───────
 class ZivIndexNotFoundError(ZivError):
     """Index file not found."""
+
+
+class ZivIndexMismatchError(ZivError):
+    """Raised when the active embedding model or dimension does not match the built index."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        indexed_model: str | None = None,
+        indexed_dim: int | None = None,
+        active_model: str | None = None,
+        active_dim: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.indexed_model = indexed_model
+        self.indexed_dim = indexed_dim
+        self.active_model = active_model
+        self.active_dim = active_dim
 
 
 # ── Runtime errors ───────
