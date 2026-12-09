@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Annotated
 
 
@@ -13,6 +14,17 @@ from rich.logging import RichHandler
 from rich.panel import Panel
 
 
+def _configure_utf8_streams() -> None:
+    """Ensure stdout and stderr use UTF-8 with safe fallback on Windows consoles and pipes."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_utf8_streams()
 console = Console()
 
 
