@@ -86,10 +86,14 @@ jobs:
 
             if [ -d ".venv/Scripts" ]; then
               VENV_BIN=".venv/Scripts"
+              EXE_EXT=".exe"
             else
               VENV_BIN=".venv/bin"
+              EXE_EXT=""
             fi
+            PY_EXE="$VENV_BIN/python$EXE_EXT"
 
+            rm -rf dist
             if uv build > build.log 2>&1; then
               echo "- **Package Build:** ✅ Passed"
             else
@@ -98,7 +102,7 @@ jobs:
               exit 1
             fi
 
-            if uv pip install --python "$VENV_BIN/python" dist/*.whl pytest > install.log 2>&1; then
+            if uv pip install --python "$PY_EXE" dist/*.whl pytest > install.log 2>&1; then
               echo "- **Wheel & Dependency Install:** ✅ Passed"
             else
               echo "- **Wheel & Dependency Install:** ❌ Failed"
@@ -106,11 +110,11 @@ jobs:
               exit 1
             fi
 
-            ZIV_VER=$("$VENV_BIN/python" -c "import importlib.metadata as m; print(m.version('ziv'))" 2>/dev/null || echo "unknown")
-            PY_EXACT=$("$VENV_BIN/python" -c "import platform; print(platform.python_version())" 2>/dev/null || echo "${{ matrix.python-version }}")
+            ZIV_VER=$("$PY_EXE" -c "import importlib.metadata as m; print(m.version('ziv'))" 2>/dev/null || echo "unknown")
+            PY_EXACT=$("$PY_EXE" -c "import platform; print(platform.python_version())" 2>/dev/null || echo "${{ matrix.python-version }}")
             echo "- **Installed \`ziv\` Version:** \`$ZIV_VER\` (Runtime Python \`$PY_EXACT\`)"
 
-            if "$VENV_BIN/ziv" --help > cli.log 2>&1; then
+            if "$VENV_BIN/ziv$EXE_EXT" --help > cli.log 2>&1; then
               echo "- **CLI (\`ziv --help\`):** ✅ Passed"
             else
               echo "- **CLI (\`ziv --help\`):** ❌ Failed"
@@ -118,7 +122,7 @@ jobs:
               exit 1
             fi
 
-            if "$VENV_BIN/pytest" -m "not smoke" -q > pytest.log 2>&1; then
+            if "$VENV_BIN/pytest$EXE_EXT" -m "not smoke" -q > pytest.log 2>&1; then
               PYTEST_SUMMARY=$(tail -n 1 pytest.log)
               echo "- **Offline Test Suite (\`pytest -m \"not smoke\"\`):** ✅ Passed (\`$PYTEST_SUMMARY\`)"
             else
@@ -126,7 +130,7 @@ jobs:
               echo '```text'; tail -n 50 pytest.log; echo '```'
               exit 1
             fi
-          } > "$REPORT_FILE"
+          } | tee "$REPORT_FILE"
 
       - name: Upload per-job report
         uses: actions/upload-artifact@v7
