@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import requests
@@ -30,7 +30,6 @@ from rich.progress import (
 from rich.table import Table
 
 from ziv.api.process_manager import get_server_url
-from ziv.benchmark.telemetry import TelemetryCollector
 from ziv.core.chunker import Chunk, chunk_directory
 from ziv.core.file_loader import load_files_from_directory
 from ziv.core.vector_store import ID_MAP_FILENAME, build_and_save
@@ -41,6 +40,9 @@ from ziv.utils.errors import (
     ZivIndexNotFoundError,
     ZivServerUnavailable,
 )
+
+if TYPE_CHECKING:
+    from ziv.benchmark.telemetry import TelemetryCollector
 
 logger = logging.getLogger(__name__)
 
