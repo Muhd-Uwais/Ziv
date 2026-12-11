@@ -9,7 +9,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/ziv?color=blue&label=pypi)](https://pypi.org/project/ziv/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green)](LICENSE)
-[![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
+[![Status](https://img.shields.io/badge/status-0.4.0rc1%20(pre--release)-orange)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
 
 </div>
@@ -17,6 +17,12 @@
 <div align="center">
   <img src="https://github.com/Muhd-Uwais/Pong/blob/master/ziv_demo.gif?raw=true" alt="ziv demo" width="700"/>
 </div>
+
+---
+
+> **Pre-release (`0.4.0rc1`):** This documentation reflects the `0.4.0rc1` release candidate. `ziv init` has been replaced by the `ziv model` lifecycle commands, and `ziv config` has been added.
+>
+> **⚠️ Performance & Optimization Notice:** The embedding models and surrounding workflows in `0.4.0rc1` are **not yet optimized**. Benchmarking is actively underway on this release candidate, and targeted performance optimizations will follow immediately after—leading up to the **stable `0.4.0` release next Friday, December 18, 2026 (`18-Dec-2026`)**. Stay tuned!
 
 ---
 
@@ -43,12 +49,15 @@ Everything runs on your machine — no cloud, no API keys, no code leaving your 
 ## Features
 
 - **Natural language search** — query your code with plain English using semantic similarity (cosine distance)
-- **Fully local & private** — the embedding model and FAISS index run entirely on your machine; no data is sent anywhere
-- **ONNX-accelerated inference** — uses a compact `all-MiniLM-L6-v2`-based ONNX model for fast CPU inference with multi-threaded ONNX Runtime
+- **Fully local & private** — embedding models and FAISS indexes run entirely on your machine; no data is sent anywhere
+- **Model registry & lifecycle management** — install, inspect, list, switch default models, and safely remove unused models via `ziv model`
+- **Index & query model validation** — detects model and dimension mismatches between index creation and search so stale or mismatched embeddings fail loudly instead of returning silent noise
+- **Global configuration controls** — manage defaults (`top_k`, active model, schema info) and reset settings via `ziv config`
+- **ONNX-accelerated inference** — runs ONNX embedding models locally with multi-threaded ONNX Runtime
 - **Incremental indexing** — chunks are content-hashed; re-running `build-index` only embeds files that changed, not the entire codebase
 - **Smart directory pruning** — automatically skips `.git`, `__pycache__`, virtual environments, build artefacts, and more
-- **Background embedding server** — the model loads once into a persistent FastAPI process; all index and search calls reuse it with no per-query startup cost
-- **Rich CLI output** — color-coded tables, progress bars, spinners, and panels powered by [Rich](https://github.com/Textualize/rich)
+- **Background embedding server** — loads the selected model once into a persistent FastAPI process with health telemetry (`load_duration`, `loaded_at`) and per-start `--model` override support
+- **Rich CLI output & fast startup** — deferred heavy imports for snappy CLI commands alongside color-coded tables, progress bars, spinners, and panels powered by [Rich](https://github.com/Textualize/rich)
 - **Port auto-selection** — the embedding server picks a free port automatically if you don't specify one
 
 ---
@@ -59,7 +68,13 @@ Everything runs on your machine — no cloud, no API keys, no code leaving your 
 pip install ziv
 ```
 
-On first run, `ziv init` downloads the ONNX embedding model (~90 MB) from Hugging Face automatically. Requires Python 3.10+.
+To install the `0.4.0rc1` pre-release directly:
+
+```bash
+pip install --pre "ziv==0.4.0rc1"
+```
+
+After installing, install an embedding model using `ziv model install` (see [Quickstart](#quickstart) below). Requires Python 3.10+.
 
 > **Warning:** Current version supports Python files only. Support for JavaScript, TypeScript, Rust, and other languages is planned for future versions.
 
@@ -71,10 +86,10 @@ On first run, `ziv init` downloads the ONNX embedding model (~90 MB) from Huggin
 # Step 1: Go to your Python project
 cd your-python-project
 
-# Step 2: Initialize ziv (downloads model on first run — ~15s)
-ziv init
+# Step 2: Install an embedding model (downloads model on first install)
+ziv model install
 
-# Step 3: Start the background server
+# Step 3: Start the background server (optionally override model with --model)
 ziv start
 
 # Step 4: Build the index (run once, or after significant changes)
@@ -106,8 +121,8 @@ Example output:
 ## Requirements
 
 - Python 3.10+
-- OS: Linux, Windows (macOS: SIGTERM-based process handling is present in the code, but end-to-end testing on macOS has not been done — community feedback welcome)
-- Disk: ~100 MB baseline (model).
+- OS: Linux, Windows (macOS: SIGTERM-based process handling is present in the code, though full cross-OS verification is ongoing — feedback welcome)
+- Disk: ~100 MB+ baseline depending on installed model(s).
   Additional storage scales with indexed code (~1–2 KB per chunk for embeddings + metadata).
 - RAM: ~150–200 MB baseline (model + runtime).
   Can increase during indexing depending on batch size and workload,
@@ -118,55 +133,81 @@ Example output:
 
 ## Commands Reference
 
-| Command              | Description                                           | When to use it                                        |
-| -------------------- | ----------------------------------------------------- | ----------------------------------------------------- |
-| `ziv init`           | Download the ONNX embedding model to `~/.ziv/models/` | Once per machine, before first use                    |
-| `ziv start`          | Launch the background embedding server                | Before running `build-index` or `search`              |
-| `ziv stop`           | Stop the background embedding server                  | When done searching                                   |
-| `ziv status`         | Show server status, PID, and model readiness          | To check if the server is running                     |
-| `ziv build-index`    | Embed all `.py` files and build the FAISS index       | Once after setup, then after significant code changes |
-| `ziv search <query>` | Search the codebase with a natural language query     | Any time the server is running and index is built     |
-| `ziv feedback`       | Open the built-in feedback form in the browser        | To report bugs or request features                    |
+| Command                   | Description                                                                  | When to use it                                        |
+| ------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `ziv model <subcommand>`  | Manage embedding models (`install`, `list`, `info`, `set-default`, `remove`) | Before first use or when switching/managing models    |
+| `ziv config <subcommand>` | Inspect or update global config (`show`, `set-topk`, `reset`)                | To view settings, change default `top_k`, or reset    |
+| `ziv start`               | Launch the background embedding server (supports `--model`)                  | Before running `build-index` or `search`              |
+| `ziv stop`                | Stop the background embedding server                                         | When done searching                                   |
+| `ziv status`              | Show server status, PID, and model readiness                                 | To check if the server is running                     |
+| `ziv build-index`         | Embed all `.py` files and build the FAISS index                              | Once after setup, then after significant code changes |
+| `ziv search <query>`      | Search the codebase with a natural language query (limit `1–15`)             | Any time the server is running and index is built     |
+| `ziv feedback`            | Open the built-in feedback form in the browser                               | To report bugs or request features                    |
 
 ### Command Details
 
-### `ziv init`
+### `ziv model`
 
-Download the embedding model to local storage. Run this **once** before using any other command.
+Manage the embedding model lifecycle (`install`, `list`, `info`, `set-default`, `remove`).
 
 ```
-ziv init [OPTIONS]
+ziv model [COMMAND] [OPTIONS]
 ```
 
-The model is stored in `~/.ziv/models/embedder-fast-onnx/`. If the model is already fully installed, the command exits immediately without re-downloading.
+- `ziv model install [MODEL]` — Download and register an embedding model into `~/.ziv/models/`.
+- `ziv model list` — List available/installed models and show the active default model.
+- `ziv model info [MODEL]` — Display detailed metadata for a model.
+- `ziv model set-default <MODEL>` — Set the default embedding model used by `ziv`.
+- `ziv model remove <MODEL> [--force | -f]` — Remove an installed model. Refuses to remove the currently active default model unless `--force` / `-f` is passed.
 
-| Flag        | Short | Default | Description                                                    |
-| ----------- | ----- | ------- | -------------------------------------------------------------- |
-| `--model`   | `-m`  | `fast`  | Model variant to download. Only `fast` is currently available. |
-| `--verbose` | `-v`  | `False` | Show detailed download logs.                                   |
-| `--help`    | `-h`  | —       | Show help for this command.                                    |
-
-**Example:**
+**Examples:**
 
 ```bash
-ziv init
-ziv init --model fast --verbose
+ziv model install
+ziv model list
+ziv model info
+ziv model set-default <model-name>
+ziv model remove <model-name>
+ziv model remove <model-name> --force
+```
+
+---
+
+### `ziv config`
+
+Inspect and manage global Ziv configuration (`show`, `set-topk`, `reset`).
+
+```
+ziv config [COMMAND] [OPTIONS]
+```
+
+- `ziv config show` — Display the default model, default `top_k`, number of installed models, config schema version, and config file path.
+- `ziv config set-topk <VALUE>` — Update the default `top_k` setting.
+- `ziv config reset` — Reset configuration values to defaults while re-registering any already-downloaded models.
+
+**Examples:**
+
+```bash
+ziv config show
+ziv config set-topk 5
+ziv config reset
 ```
 
 ---
 
 ### `ziv start`
 
-Start the background embedding server. The server loads the ONNX model into memory once and keeps it resident so `build-index` and `search` share the same model instance without any per-call startup cost.
+Start the background embedding server. The server loads the selected model into memory once and keeps it resident so `build-index` and `search` share the same model instance without any per-call startup cost.
 
 ```
 ziv start [OPTIONS]
 ```
 
-The server runs on `127.0.0.1` and writes its PID, port, and URL to `~/.ziv/server.instance`. If a server is already running, the command reports the existing URL and exits.
+The server runs on `127.0.0.1` and writes its PID, port, and URL to `~/.ziv/server.instance` (with logs written to `~/.ziv/server.log`). If `--model` is provided, Ziv attempts to load that model and falls back to the configured default model if it is not installed or found. If a server is already running, the command reports the existing URL and exits.
 
 | Flag        | Short | Default | Description                                                                     |
 | ----------- | ----- | ------- | ------------------------------------------------------------------------------- |
+| `--model`   | `-m`  | default | Model to load on startup; falls back to the default model if unavailable.       |
 | `--port`    | `-p`  | auto    | Port to bind the server on. Automatically selects a free port if not specified. |
 | `--verbose` | `-v`  | `False` | Show detailed startup logs.                                                     |
 | `--help`    | `-h`  | —       | Show help for this command.                                                     |
@@ -174,8 +215,9 @@ The server runs on `127.0.0.1` and writes its PID, port, and URL to `~/.ziv/serv
 **Examples:**
 
 ```bash
-ziv start              # auto-select a free port
-ziv start --port 8765  # bind to a specific port
+ziv start                      # start using the default model and auto-selected port
+ziv start --model <model-name> # load a specific model (with fallback to default)
+ziv start --port 8765          # bind to a specific port
 ```
 
 ---
@@ -212,18 +254,18 @@ ziv build-index . --verbose            # with detailed logging
 
 ### `ziv search`
 
-Search the indexed codebase using a natural language query. The query is embedded by the running server and compared against the FAISS index using cosine similarity. Results are ranked by score (higher = more relevant).
+Search the indexed codebase using a natural language query. The query is embedded by the running server and compared against the FAISS index using cosine similarity. Results are ranked by score (higher = more relevant). Ziv also validates model and vector dimension compatibility against the index so mismatched models raise an error instead of returning misleading matches.
 
 ```
 ziv search QUERY [OPTIONS]
 ```
 
-| Argument / Flag | Short | Default      | Description                    |
-| --------------- | ----- | ------------ | ------------------------------ |
-| `QUERY`         | —     | *(required)* | Natural language search query. |
-| `--limit`       | `-l`  | `3`          | Number of results to return.   |
-| `--verbose`     | `-v`  | `False`      | Show internal logs.            |
-| `--help`        | `-h`  | —            | Show help for this command.    |
+| Argument / Flag | Short | Default      | Description                           |
+| --------------- | ----- | ------------ | ------------------------------------- |
+| `QUERY`         | —     | *(required)* | Natural language search query.        |
+| `--limit`       | `-l`  | `3`          | Number of results to return (`1–15`). |
+| `--verbose`     | `-v`  | `False`      | Show internal logs.                   |
+| `--help`        | `-h`  | —            | Show help for this command.           |
 
 **Examples:**
 
@@ -313,18 +355,19 @@ ziv search --help
 
 ---
 
-## Configuration
+## Configuration & Storage
 
-ziv has no configuration file. All runtime state lives in two locations:
+Ziv manages global configuration under `~/.ziv/` (via `ziv config`) alongside local runtime and index files:
 
-| Path                                | Contents                                                                           |
-| ----------------------------------- | ---------------------------------------------------------------------------------- |
-| `~/.ziv/models/embedder-fast-onnx/` | Downloaded ONNX model files (`model.onnx`, tokenizer, config)                      |
-| `~/.ziv/server.instance`            | PID, port, and URL of the running embedding server                                 |
-| `~/.ziv/server.log`                 | Embedding server stdout/stderr log                                                 |
-| `~/.ziv/feedback/`                  | JSON files saved from `ziv feedback` submissions                                   |
-| `.ziv/` *(project-local)*           | FAISS index (`index.faiss`), metadata map (`id_map.json`)                          |
-| `.ziv/cache/` *(project-local)*     | Embedding cache (`embeddings.npy`, `cache_manifest.json`) for incremental indexing |
+| Path                            | Contents                                                                           |
+| ------------------------------- | ---------------------------------------------------------------------------------- |
+| `~/.ziv/`                       | Global Ziv home directory (config, models, logs, feedback)                         |
+| `~/.ziv/models/`                | Downloaded embedding model directories                                             |
+| `~/.ziv/server.instance`        | PID, port, and URL of the running embedding server                                 |
+| `~/.ziv/server.log`             | Embedding server stdout/stderr log                                                 |
+| `~/.ziv/feedback/`              | JSON files saved from `ziv feedback` submissions                                   |
+| `.ziv/` *(project-local)*       | FAISS index (`index.faiss`), metadata map (`id_map.json`)                          |
+| `.ziv/cache/` *(project-local)* | Embedding cache (`embeddings.npy`, `cache_manifest.json`) for incremental indexing |
 
 No environment variables are required. The `~/.ziv` home directory and the `.ziv` project directory are created automatically on first use.
 
@@ -332,7 +375,7 @@ No environment variables are required. The `~/.ziv` home directory and the `.ziv
 
 ## How It Works
 
-ziv's pipeline has four stages:
+Ziv's pipeline has four stages:
 
 ```
  Source files
@@ -353,9 +396,9 @@ ziv's pipeline has four stages:
  ┌──────────────────────────────────────────────────────────────┐
  │  Embedding server (FastAPI + uvicorn, background process)    │
  │                                                              │
- │  LightEmbedder (ONNX Runtime + all-MiniLM-L6-v2)             │
+ │  Embedder (ONNX Runtime + registered model)                  │
  │    tokenize → ONNX inference → mean pool → L2 normalize      │
- │    → 384-dimensional float32 vectors                         │
+ │    → float32 vectors (validated against index model/dims)    │
  └──────────────────┬───────────────────────────────────────────┘
                     │  POST /encode-chunks  (batched)
                     │  POST /encode-query   (search time)
@@ -370,10 +413,10 @@ ziv's pipeline has four stages:
         ▼
     ziv search
         │
-        └─ embed query → cosine similarity → top-k ranked results
+        └─ embed query → validate model/dims → cosine similarity → top-k ranked results
 ```
 
-A FastAPI server runs as a background process and keeps the ONNX model loaded in memory for the duration of the session. Embeddings are generated in batches (default 128 chunks per batch) via the local HTTP API. The resulting vectors are L2-normalised and stored in a FAISS `IndexFlatIP` index on disk in `.ziv/`. Incremental indexing compares chunk content hashes against a cache manifest, so only files that have changed since the last `build-index` run are re-embedded — the rest are reused from cache.
+A FastAPI server runs as a background process and keeps the selected model loaded in memory for the duration of the session. Embeddings are generated in batches (default 128 chunks per batch) via the local HTTP API. The resulting vectors are L2-normalised and stored in a FAISS `IndexFlatIP` index on disk in `.ziv/`. Incremental indexing compares chunk content hashes against a cache manifest, so only files that have changed since the last `build-index` run are re-embedded — the rest are reused from cache.
 
 ---
 
@@ -386,83 +429,80 @@ A FastAPI server runs as a background process and keeps the ONNX model loaded in
 
 > Incremental re-indexing (after small changes) is significantly faster — only modified files are re-embedded.
 >
-> Future versions will include Rust-based parallel processing for faster embedding (planned for 0.5.0+).
+> **Note:** Performance optimizations for the new multi-model workflow are scheduled right after `0.4.0rc1` benchmarking ahead of the stable `0.4.0` release on **December 18, 2026 (`18-Dec-2026`)**. Future versions (`0.5.0+`) will also introduce Rust-based parallel processing.
 
 ---
 
 ## Known Limitations
 
-**Model quality:**
-Ziv uses `all-MiniLM-L6-v2`, a general-purpose English sentence model, not a code-specific model. It was trained on natural language text, not source code. As a result:
-- Search quality is useful for codebase navigation but not precise for complex code semantics
-- Very short queries (under 4 words) may return less relevant results
+> **⚠️ Unoptimized Models & Workflow (`0.4.0rc1`):**
+> The embedding models and surrounding workflows in `0.4.0rc1` are **not yet optimized**. We will be benchmarking this release candidate to guide targeted optimizations across inference and indexing. The **stable `0.4.0` release** incorporating these improvements is scheduled for **next Friday, December 18, 2026 (`18-Dec-2026`)** — stay tuned!
 
-A code-aware model is the top priority for version 0.4.0 and will significantly improve accuracy.
+**Model selection & quality:**
+Depending on the model installed and selected in `ziv model`, retrieval accuracy varies between general-purpose and code-oriented embeddings. Switching models without rebuilding your index will raise a model/dimension mismatch error on search — re-run `ziv build-index` after changing models.
 
 **Language support:** Only Python files (`.py`) are indexed in this version.
 
-**Query time:** Queries take ~3 seconds — a known bottleneck being addressed in the roadmap.
+**Query time:** Queries take ~2–3 seconds — a known bottleneck being addressed in the roadmap.
 
-**Beta status:** APIs and CLI flags may change before stable release (1.0.0).
+**Pre-release status (`0.4.0rc1`):** APIs, model options, and CLI flags may change before `0.4.0` (`18-Dec-2026`) and `1.0.0`.
 
 ---
 
 ## Roadmap
 
-| Version    | Status            | Focus                                                              |
-| ---------- | ----------------  | -------------------------------------------------------------------|
-| **0.3.0**  | ✅ Current (Beta) | FAISS retrieval, ONNX model, incremental indexing, improved CLI    |
-| **0.4.0**  | 🔜 Next           | Code-aware embedding model                                         |
-| **0.4.1**  | 🔜 Soon           | AST-based chunking for better accuracy                             |
-| **0.5.0+** | 🔜 Planned        | Multi-language support, Rust-based performance improvements        |
-
-The primary goal of 0.4.0 is replacing the general-purpose model with a code-aware one and switching from line-based chunking to AST-level parsing — this is expected to significantly improve retrieval quality.
+| Version      | Status                  | Focus                                                                                   |
+| ------------ | ----------------------- | --------------------------------------------------------------------------------------- |
+| **0.3.0**    | Previous                | FAISS retrieval, ONNX model, incremental indexing, CLI baseline                         |
+| **0.4.0rc1** | 🧪 Current Release Cand. | Model registry & `ziv model` lifecycle, `ziv config`, mismatch checks, lazy CLI imports |
+| **0.4.0**    | 🔜 Dec 18, 2026          | Stable `0.4.0` release with post-RC benchmark optimizations                             |
+| **0.5.0+**   | 🔜 Planned               | Multi-language support, AST-based chunking for better accuracy                          |
 
 ---
 
 ## Project Structure
 
-```
-ziv/
-├── src/
-│   └── ziv/
-│       ├── __init__.py
-│       ├── api/
-│       │   ├── __init__.py
-│       │   ├── embed_server.py      # FastAPI app — ONNX inference endpoints
-│       │   ├── embedder.py          # ONNX Runtime session and tokenizer
-│       │   └── process_manager.py   # Server start/stop/status, PID/port management
-│       ├── cli/
-│       │   ├── __init__.py
-│       │   ├── feedback.py          # Browser-based feedback form server
-│       │   ├── main.py              # Typer CLI — all commands
-│       │   └── templates/           # HTML templates for feedback form
-│       ├── core/
-│       │   ├── __init__.py
-│       │   ├── chunker.py           # Sliding-window line-based file chunker
-│       │   ├── downloader.py        # HuggingFace model downloader
-│       │   ├── file_loader.py       # .py file discovery and loading
-│       │   └── vector_store.py      # FAISS index build, load, and search
-│       ├── pipelines/
-│       │   ├── __init__.py
-│       │   ├── index_builder.py     # Full build-index pipeline
-│       │   └── retriever.py         # Query pipeline
-│       ├── static/                  # Static assets for feedback UI
-│       └── utils/
-│           ├── __init__.py
-│           └── hash_utils.py        # Deterministic SHA hash for chunk IDs
-├── assets/
-│   ├── ziv_demo.gif
-│   └── ziv_logo.svg
-├── benchmarks/
-├── scripts/
-├── tests/
-├── pyproject.toml
-├── LICENSE
-├── NOTICE
-├── SECURITY.md
-├── README.md
-└── README_PYPI.md
+```text
+src/
+├── ziv
+│   ├── api
+│   │   ├── __init__.py
+│   │   ├── embed_server.py
+│   │   ├── embedder.py
+│   │   └── process_manager.py
+│   ├── cli
+│   │   ├── templates
+│   │   │   └── feedback.html
+│   │   ├── __init__.py
+│   │   ├── config.py
+│   │   ├── feedback.py
+│   │   ├── main.py
+│   │   └── model.py
+│   ├── core
+│   │   ├── __init__.py
+│   │   ├── chunker.py
+│   │   ├── downloader.py
+│   │   ├── file_loader.py
+│   │   ├── model_registry.py
+│   │   ├── remover.py
+│   │   └── vector_store.py
+│   ├── pipelines
+│   │   ├── __init__.py
+│   │   ├── index_builder.py
+│   │   └── retriever.py
+│   ├── static
+│   │   ├── favicon
+│   │   │   └── favicon.ico
+│   │   └── icon-192x192.png
+│   ├── utils
+│   │   ├── __init__.py
+│   │   ├── cli_utils.py
+│   │   ├── config_utils.py
+│   │   ├── errors.py
+│   │   ├── hash_utils.py
+│   │   └── paths.py
+│   └── __init__.py
+└── __init__.py
 ```
 
 ---
@@ -481,7 +521,7 @@ Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for det
 
 ## Contributing
 
-Ziv is in active development and welcomes contributions. Open an issue before submitting a large pull request so the direction can be discussed first. Bug reports with clear reproduction steps are especially valuable during the beta — they directly influence what gets fixed in the next release. Feature requests are tracked on [GitHub Issues](https://github.com/Muhd-Uwais/ziv/issues). Code style follows standard Python conventions; run existing tests before submitting.
+Ziv is in active development and welcomes contributions. Open an issue before submitting a large pull request so the direction can be discussed first. Bug reports with clear reproduction steps are especially valuable during pre-releases — they directly influence what gets fixed before the stable release. Feature requests are tracked on [GitHub Issues](https://github.com/Muhd-Uwais/ziv/issues). Code style follows standard Python conventions; run existing tests (`pytest`) before submitting.
 
 ---
 

@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "ziv"
 version = "0.4.0rc1"
 description = "Local semantic code search for Python repositories — no cloud, no API keys."
-readme = { file = "README_PYPI.md", content-type = "text/markdown" }
+readme = { file = "README.md", content-type = "text/markdown" }
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10, <3.15"
