@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ziv"
-version = "0.4.0dev2"
+version = "0.4.0rc1"
 description = "Local semantic code search for Python repositories — no cloud, no API keys."
 readme = { file = "README_PYPI.md", content-type = "text/markdown" }
 license = "Apache-2.0"
@@ -36,6 +36,24 @@ authors = [{ name = "Muhd Uwais" }]
 [tool.hatch.build.targets.wheel]
 packages = ["src/ziv"]
 
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "smoke: end-to-end tests requiring real installed ONNX models",
+]
+filterwarnings = [
+    "ignore:builtin type SwigPy.* has no __module__ attribute:DeprecationWarning",
+    "ignore:builtin type swigvarlink has no __module__ attribute:DeprecationWarning",
+    "ignore:.*CallSpec2 has been renamed to CallSpec.*:pytest.PytestRemovedIn10Warning",
+]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--import-mode=importlib",
+]
 
 [project.scripts]
 ziv = "ziv.cli.main:run_cli"
