@@ -1,4 +1,4 @@
-"""Start, stop, and inspect the embedding server process."""
+"""Start, stop, and inspect the background embedding server process."""
 
 from __future__ import annotations
 
@@ -9,25 +9,55 @@ import socket
 import subprocess
 import sys
 import time
-from pathlib import Path
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import psutil
 import requests
-from rich.console import Console
+
+from ziv.utils.errors import (
+    ZivPortInUseError,
+    ZivServerAlreadyRunningError,
+    ZivServerStartError,
+    ZivServerStopError,
+)
+from ziv.utils.paths import (
+    SERVER_INSTANCE_PATH,
+    SERVER_LOG_PATH,
+    ZIV_HOME,
+)
 
 
 logger = logging.getLogger(__name__)
-console = Console()
 
-ZIV_HOME = Path.home() / ".ziv"
-INSTANCE_FILE = ZIV_HOME / "server.instance"
-LOG_FILE = ZIV_HOME / "server.log"
 SERVER_APP = "ziv.api.embed_server:app"
 SERVER_HOST = "127.0.0.1"
-READY_TIMEOUT_SEC = 30
-HEALTH_TIMEOUT_SEC = 1
+READY_TIMEOUT_SEC = 30.0
+HEALTH_TIMEOUT_SEC = 1.0
 
+
+@dataclass(frozen=True)
+class ServerStartResult:
+    """Metadata returned after starting the embedding server."""
+
+    pid: int
+    port: int
+    url: str
+    model_name: str | None
+    startup_time_sec: float
+
+
+@dataclass(frozen=True)
+class ServerStopResult:
+    """Summary returned after stopping or inspecting the embedding server."""
+
+    stopped: bool
+    pid: int | None
+    was_stale: bool = False
+
+
+# ==== Network & Instance Helpers ====================
 
 def _find_free_port() -> int:
     """Return an available local TCP port."""
@@ -37,7 +67,7 @@ def _find_free_port() -> int:
 
 
 def _is_port_in_use(port: int) -> bool:
-    """Return True when the port is already bound."""
+    """Return True when the given TCP port is already bound on SERVER_HOST."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind((SERVER_HOST, port))
@@ -46,65 +76,92 @@ def _is_port_in_use(port: int) -> bool:
             return True
 
 
-def _read_instance() -> tuple[int | None, int | None, str | None]:
-    """Read the persisted server process metadata."""
-    if not INSTANCE_FILE.exists():
+def read_instance() -> tuple[int | None, int | None, str | None]:
+    """Read persisted server process metadata (pid, port, url)."""
+    if not SERVER_INSTANCE_PATH.exists():
         return None, None, None
 
     try:
-        pid_s, port_s, url = INSTANCE_FILE.read_text(
-            encoding="utf-8").splitlines()[:3]
-        return int(pid_s), int(port_s), url
-    except (ValueError, IndexError, OSError):
+        lines = SERVER_INSTANCE_PATH.read_text(encoding="utf-8").splitlines()
+        pid_s, port_s, url = lines[:3]
+        return int(pid_s), int(port_s), url.strip()
+    except (ValueError, IndexError, OSError) as exc:
+        logger.debug("Invalid or unreadable instance file %s: %s",
+                     SERVER_INSTANCE_PATH, exc)
         return None, None, None
 
 
 def _write_instance(pid: int, port: int, url: str) -> None:
-    """Persist the running server metadata."""
+    """Atomically persist running server metadata."""
     ZIV_HOME.mkdir(parents=True, exist_ok=True)
-    INSTANCE_FILE.write_text(f"{pid}\n{port}\n{url}\n", encoding="utf-8")
+    temp_path = SERVER_INSTANCE_PATH.with_suffix(".tmp")
+    temp_path.write_text(f"{pid}\n{port}\n{url}\n", encoding="utf-8")
+    temp_path.replace(SERVER_INSTANCE_PATH)
+    logger.debug(
+        "Wrote server instance file (pid=%d, port=%d, url=%s)", pid, port, url)
 
 
 def _remove_instance_file() -> None:
     """Delete the instance file if it exists."""
     try:
-        INSTANCE_FILE.unlink()
+        SERVER_INSTANCE_PATH.unlink()
+        logger.debug("Removed server instance file: %s", SERVER_INSTANCE_PATH)
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        logger.warning("Failed to remove instance file %s: %s",
+                       SERVER_INSTANCE_PATH, exc)
 
 
 def _process_is_alive(pid: int) -> bool:
-    """Check whether a PID still exists."""
-    return pid > 0 and psutil.pid_exists(pid)
+    """Check whether a PID exists and is not a zombie process."""
+    if pid <= 0 or not psutil.pid_exists(pid):
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
 
+
+# ==== Public Inspection API ====================
 
 def get_server_url() -> str | None:
     """Return the current server URL if the recorded PID is alive."""
-    pid, _, url = _read_instance()
+    pid, _, url = read_instance()
     if pid is None or url is None:
         return None
-    return url if _process_is_alive(pid) else None
+    if not _process_is_alive(pid):
+        logger.debug("Recorded server PID %d is no longer alive.", pid)
+        return None
+    return url
 
 
 def get_server_status() -> tuple[bool, int | None, dict[str, Any] | None]:
-    """Return server liveness and health payload if available."""
-    pid, _, url = _read_instance()
+    """Return (is_alive, pid, health_payload) for the background server."""
+    pid, _, url = read_instance()
     if pid is None or url is None or not _process_is_alive(pid):
         return False, None, None
 
     try:
-        response = requests.get(f"{url}health", timeout=HEALTH_TIMEOUT_SEC)
+        response = requests.get(
+            f"{url.rstrip('/')}/health", timeout=HEALTH_TIMEOUT_SEC)
         if response.ok:
             return True, pid, response.json()
-    except requests.RequestException:
-        pass
+        logger.debug("Health endpoint returned HTTP %d for PID %d",
+                     response.status_code, pid)
+    except requests.RequestException as exc:
+        logger.debug("Health endpoint unreachable for PID %d: %s", pid, exc)
 
     return True, pid, None
 
 
-def _build_subprocess_kwargs(log_file) -> dict[str, Any]:
-    """Build platform-specific subprocess options."""
+# ==== Process Lifecycle ====================
+
+def _build_subprocess_kwargs(log_file: Any) -> dict[str, Any]:
+    """Build platform-specific subprocess options for detached execution."""
     kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
         "stdout": log_file,
         "stderr": log_file,
         "close_fds": True,
@@ -113,121 +170,33 @@ def _build_subprocess_kwargs(log_file) -> dict[str, Any]:
     if sys.platform == "win32":
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
         kwargs.update(
             {
                 "startupinfo": startupinfo,
-                "creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+                "creationflags": (
+                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                ),
             }
         )
+    else:
+        kwargs["start_new_session"] = True
 
     return kwargs
 
 
-def start_server(port: int | None = None) -> None:
-    """Start the embedding server in the background."""
-    ZIV_HOME.mkdir(parents=True, exist_ok=True)
-
-    is_alive, pid, _ = get_server_status()
-    if is_alive:
-        _, _, url = _read_instance()
-        console.print(
-            f"[yellow]ℹ️  Server already running (PID: {pid}) at {url}[/yellow]")
-        return
-
-    _remove_instance_file()
-
-    if port is None:
-        resolved_port = _find_free_port()
-    else:
-        if _is_port_in_use(port):
-            console.print(
-                f"[bold red]❌ Port {port} is already in use.[/bold red] "
-                "Use a different port or omit [cyan]--port[/cyan] to auto-select."
-            )
-            return
-        resolved_port = port
-
-    server_url = f"http://{SERVER_HOST}:{resolved_port}/"
-
-    with LOG_FILE.open("a", encoding="utf-8") as log_file:
-        try:
-            with console.status(
-                "[bold green]Starting AI Embedding Server...[/bold green]",
-                spinner="arc",
-            ):
-                process = subprocess.Popen(
-                    [
-                        "uvicorn",
-                        SERVER_APP,
-                        "--host",
-                        SERVER_HOST,
-                        "--port",
-                        str(resolved_port),
-                    ],
-                    **_build_subprocess_kwargs(log_file),
-                )
-
-                _write_instance(process.pid, resolved_port, server_url)
-                console.print(f"[dim]→ Binding on {server_url}[/dim]")
-
-                deadline = time.monotonic() + READY_TIMEOUT_SEC
-                while time.monotonic() < deadline:
-                    if process.poll() is not None:
-                        console.print(
-                            "\n[bold red]❌ Server failed to start.[/bold red]")
-                        console.print(
-                            f"🔍 Check logs: [cyan]cat {LOG_FILE}[/cyan]")
-                        _remove_instance_file()
-                        return
-
-                    is_running, _, health = get_server_status()
-                    if is_running and health and health.get("model_status") == "Ready":
-                        elapsed = READY_TIMEOUT_SEC - \
-                            max(0.0, deadline - time.monotonic())
-                        console.print(
-                            f"✅ [bold green]Server ready![/bold green] "
-                            f"[white](Took {elapsed:.1f}s, port {resolved_port})[/white]"
-                        )
-                        logger.info("Server ready at %s", server_url)
-                        return
-
-                    time.sleep(1)
-
-                console.print(
-                    "\n[bold yellow]⚠️ Timed out waiting for server. "
-                    "It may still be loading.[/bold yellow]"
-                )
-
-        except PermissionError:
-            logger.exception("Permission denied while starting uvicorn")
-            console.print(
-                "[bold red]❌ Permission denied.[/bold red] "
-                "Try running with elevated privileges."
-            )
-            _remove_instance_file()
-        except OSError as exc:
-            logger.exception("OS error while starting server")
-            console.print(f"[bold red]❌ System error:[/bold red] {exc}")
-            _remove_instance_file()
-        except Exception as exc:
-            logger.exception("Unexpected error while starting server")
-            console.print(f"[bold red]❌ Unexpected error:[/bold red] {exc}")
-            _remove_instance_file()
-
-
 def _terminate_pid(pid: int) -> None:
-    """Terminate a process gracefully, then force kill if needed."""
-    if sys.platform == "win32":
+    """Terminate a process gracefully, escalating to force kill if needed."""
+    logger.debug("Terminating server process PID %d...", pid)
 
-        result = subprocess.run(
+    if sys.platform == "win32":
+        subprocess.run(
             ["taskkill", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            check=False,
         )
-
-        deadline = time.time() + 3
-        while time.time() < deadline:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
             if not _process_is_alive(pid):
                 return
             time.sleep(0.2)
@@ -236,47 +205,209 @@ def _terminate_pid(pid: int) -> None:
             ["taskkill", "/T", "/F", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            check=False,
         )
         return
 
     try:
         os.kill(pid, signal.SIGTERM)
-    except OSError:
+    except ProcessLookupError:
         return
+    except PermissionError as exc:
+        raise ZivServerStopError(
+            f"Permission denied stopping server PID {pid}.") from exc
 
-    deadline = time.time() + 2
-    while time.time() < deadline:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
         if not _process_is_alive(pid):
             return
         time.sleep(0.2)
 
+    logger.warning(
+        "Server PID %d did not exit after SIGTERM; sending SIGKILL.", pid)
     try:
         os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    except ProcessLookupError:
+        return
+    except PermissionError as exc:
+        raise ZivServerStopError(
+            f"Permission denied force-killing server PID {pid}.") from exc
 
 
-def stop_server() -> None:
-    """Stop the running embedding server."""
-    pid, _, _ = _read_instance()
+def start_server(
+    port: int | None = None,
+    model_name: str | None = None,
+) -> ServerStartResult:
+    """Start the background embedding server and wait until its model is ready."""
+    ZIV_HOME.mkdir(parents=True, exist_ok=True)
+
+    is_alive, existing_pid, health = get_server_status()
+    if is_alive:
+        _, _, existing_url = read_instance()
+        running_model = (health or {}).get("model_name")
+        logger.warning(
+            "Start aborted: server already running (pid=%s, url=%s, model=%s).",
+            existing_pid,
+            existing_url,
+            running_model,
+        )
+        raise ZivServerAlreadyRunningError(
+            f"Server is already running (PID: {existing_pid}) at {existing_url}.",
+            pid=existing_pid,
+            url=existing_url,
+            model_name=running_model,
+        )
+
+    _remove_instance_file()
+
+    if port is None:
+        resolved_port = _find_free_port()
+        logger.debug("Auto-selected free port %d.", resolved_port)
+    else:
+        if _is_port_in_use(port):
+            logger.error("Requested port %d is already in use.", port)
+            raise ZivPortInUseError(
+                f"Port {port} is already in use. Choose another port or omit --port."
+            )
+        resolved_port = port
+
+    server_url = f"http://{SERVER_HOST}:{resolved_port}/"
+    env = os.environ.copy()
+    if model_name:
+        env["ZIV_SERVER_MODEL"] = model_name
+    else:
+        env.pop("ZIV_SERVER_MODEL", None)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        SERVER_APP,
+        "--host",
+        SERVER_HOST,
+        "--port",
+        str(resolved_port),
+    ]
+    logger.info(
+        "Launching embedding server (model=%s, url=%s, log=%s)",
+        model_name or "default",
+        server_url,
+        SERVER_LOG_PATH,
+    )
+
+    start_monotonic = time.monotonic()
+    process: subprocess.Popen[Any] | None = None
+
+    try:
+        with SERVER_LOG_PATH.open("a", encoding="utf-8") as log_file:
+            timestamp = datetime.now(timezone.utc).isoformat()
+            log_file.write(
+                f"\n=== Ziv Embedding Server Start [{timestamp}] "
+                f"(port={resolved_port}, model={model_name or 'default'}) ===\n"
+            )
+            log_file.flush()
+
+            process = subprocess.Popen(
+                cmd,
+                env=env,
+                **_build_subprocess_kwargs(log_file),
+            )
+
+        _write_instance(process.pid, resolved_port, server_url)
+        logger.debug("Spawned Uvicorn process with PID %d", process.pid)
+
+        deadline = start_monotonic + READY_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            exit_code = process.poll()
+            if exit_code is not None:
+                _remove_instance_file()
+                logger.error(
+                    "Server process (PID %d) exited prematurely with code %d.",
+                    process.pid,
+                    exit_code,
+                )
+                raise ZivServerStartError(
+                    f"Server exited unexpectedly (code {exit_code}). "
+                    f"Inspect logs at: {SERVER_LOG_PATH}"
+                )
+
+            is_running, _, health = get_server_status()
+            if is_running and health:
+                model_status = str(health.get("model_status", ""))
+                if model_status == "Ready":
+                    elapsed = round(time.monotonic() - start_monotonic, 2)
+                    logger.info(
+                        "Server ready at %s (PID %d) in %.2fs.",
+                        server_url,
+                        process.pid,
+                        elapsed,
+                    )
+                    return ServerStartResult(
+                        pid=process.pid,
+                        port=resolved_port,
+                        url=server_url,
+                        model_name=health.get("model_name") or model_name,
+                        startup_time_sec=elapsed,
+                    )
+                if model_status.startswith("error"):
+                    _terminate_pid(process.pid)
+                    _remove_instance_file()
+                    raise ZivServerStartError(
+                        f"Server failed during model initialization ({model_status})."
+                    )
+
+            time.sleep(0.5)
+
+        # Timed out waiting for readiness — clean up the hung process
+        logger.error(
+            "Timed out after %.0fs waiting for server PID %d to become ready.",
+            READY_TIMEOUT_SEC,
+            process.pid,
+        )
+        _terminate_pid(process.pid)
+        _remove_instance_file()
+        raise ZivServerStartError(
+            f"Timed out after {int(READY_TIMEOUT_SEC)}s waiting for server to load model. "
+            f"Check logs at: {SERVER_LOG_PATH}"
+        )
+
+    except (ZivServerStartError, ZivPortInUseError, ZivServerAlreadyRunningError):
+        raise
+    except PermissionError as exc:
+        _remove_instance_file()
+        logger.exception("Permission denied while starting Uvicorn")
+        raise ZivServerStartError(
+            "Permission denied while starting the embedding server."
+        ) from exc
+    except OSError as exc:
+        _remove_instance_file()
+        logger.exception("OS error while starting server")
+        raise ZivServerStartError(
+            f"System error starting server: {exc}") from exc
+
+
+def stop_server() -> ServerStopResult:
+    """Stop the running embedding server and clean up its instance metadata."""
+    pid, _, _ = read_instance()
 
     if pid is None:
-        console.print("[yellow]ℹ️  No server is currently running.[/yellow]")
-        return
+        logger.info("Stop requested, but no server instance file exists.")
+        return ServerStopResult(stopped=False, pid=None, was_stale=False)
 
     if not _process_is_alive(pid):
-        console.print(
-            "[yellow]ℹ️  Recorded server PID is already dead.[/yellow]")
+        logger.warning(
+            "Recorded server PID %d is already dead; cleaning up stale metadata.", pid)
         _remove_instance_file()
-        return
+        return ServerStopResult(stopped=False, pid=pid, was_stale=True)
 
-    with console.status("[bold red]Stopping server...[/bold red]", spinner="bouncingBall"):
-        try:
-            _terminate_pid(pid)
-            _remove_instance_file()
-            console.print("🛑 [bold red]Server stopped.[/bold red]")
-            logger.info("Server stopped by user.")
-        except Exception as exc:
-            logger.exception("Error stopping server")
-            console.print(
-                f"[bold red]❌ Failed to stop server PID {pid}:[/bold red] {exc}")
+    try:
+        _terminate_pid(pid)
+        _remove_instance_file()
+        logger.info("Stopped embedding server (PID %d).", pid)
+        return ServerStopResult(stopped=True, pid=pid, was_stale=False)
+    except ZivServerStopError:
+        raise
+    except Exception as exc:
+        logger.exception("Unexpected error stopping server PID %d", pid)
+        raise ZivServerStopError(
+            f"Failed to stop server PID {pid}: {exc}") from exc
