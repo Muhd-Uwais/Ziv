@@ -74,8 +74,15 @@ jobs:
           if [ -f "compatibility-report.md" ]; then
             ASSETS+=("compatibility-report.md")
           fi
+
+          PRERELEASE_FLAG=()
+          if [[ "${GITHUB_REF_NAME}" =~ [0-9]\.?(a|b|rc|dev)[0-9]*$ ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
           gh release create "${GITHUB_REF_NAME}" "${ASSETS[@]}" \
             --title "Ziv ${GITHUB_REF_NAME}" \
+            "${PRERELEASE_FLAG[@]}" \
             --generate-notes
 
       - name: Generate deployment-report.md

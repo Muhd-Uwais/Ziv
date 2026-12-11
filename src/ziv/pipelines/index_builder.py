@@ -1,42 +1,73 @@
-"""Index building pipeline for ziv — file loading, chunking, caching, and FAISS."""
+"""Index building pipeline for Ziv — file discovery, chunking, caching, and FAISS."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
-import os
 import time
-from typing import Any
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import requests
-from rich.console import Console
+from rich import box
 from rich.panel import Panel
 from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
     Progress,
     SpinnerColumn,
-    BarColumn,
+    TaskID,
+    TaskProgressColumn,
     TextColumn,
     TimeElapsedColumn,
     TimeRemainingColumn,
-    MofNCompleteColumn,
-    TaskProgressColumn,
 )
 from rich.table import Table
 
-from ..core.file_loader import load_files_from_directory
-from ..core.chunker import chunk_directory
-from ..core.vector_store import build_and_save
-from ..api.process_manager import get_server_url
-from .retriever import ServerUnavailable
+from ziv.api.process_manager import get_server_url
+from ziv.core.chunker import Chunk, chunk_directory
+from ziv.core.file_loader import load_files_from_directory
+from ziv.core.vector_store import ID_MAP_FILENAME, build_and_save
+from ziv.utils.cli_utils import console, print_warning
+from ziv.utils.config_utils import index_config
+from ziv.utils.errors import (
+    ZivError,
+    ZivIndexNotFoundError,
+    ZivServerUnavailable,
+)
+
+if TYPE_CHECKING:
+    from ziv.benchmark.telemetry import TelemetryCollector
 
 logger = logging.getLogger(__name__)
-console = Console()
+
+HEALTH_TIMEOUT_SEC = 2.0
+ENCODE_TIMEOUT = (10.0, 120.0)
+
+
+@dataclass(frozen=True)
+class IndexBuildResult:
+    """Summary metrics returned after building a semantic search index."""
+
+    root_path: Path
+    output_dir: Path
+    model_name: str
+    dim: int
+    total_files: int
+    total_chunks: int
+    cached_chunks: int
+    embedded_chunks: int
+    indexed_vectors: int
+    elapsed_sec: float
 
 
 def _make_progress() -> Progress:
-    """Return a consistent progress bar with spinner and elapsed/remaining time."""
+    """Return a consistent Rich progress bar with spinner and elapsed/remaining time."""
     return Progress(
         SpinnerColumn(spinner_name="dots", style="bold cyan"),
         TextColumn("{task.description}", justify="left"),
@@ -52,224 +83,464 @@ def _make_progress() -> Progress:
 
 
 class BuildIndex:
-    """Orchestrates indexing: load → chunk → cache → embed → FAISS."""
+    """Orchestrates codebase indexing: load -> chunk -> cache -> embed -> FAISS."""
 
-    def __init__(self, dim: int = 384) -> None:
-        self.dim = dim
-        self.api_link = get_server_url()
+    def __init__(
+        self,
+        dim: int | None = None,
+        telemetry: TelemetryCollector | None = None,
+    ) -> None:
+        self.dim: int | None = dim
+        self.model_name: str = "unknown"
+        self.api_link: str | None = get_server_url()
+        self.telemetry: TelemetryCollector | None = telemetry
 
-    def __is_server_ready(self) -> bool:
-        """Return True if the embedding server responds with 200."""
+    # ==== Telemetry Helpers ====================
+
+    def _stage(self, name: str) -> AbstractContextManager[Any]:
+        """Enter a telemetry stage if a collector is attached."""
+        if self.telemetry is not None:
+            return self.telemetry.stage(name)
+        return nullcontext()
+
+    # ==== Server Verification ====================
+
+    def _verify_server(self) -> None:
+        """Ensure the background embedding server is running and sync active model metadata."""
         if self.api_link is None:
-            return False
+            self.api_link = get_server_url()
+
+        if self.api_link is None:
+            logger.error(
+                "Index build aborted: no active embedding server found.")
+            raise ZivServerUnavailable("Embedding server is not running.")
+
+        health_url = f"{self.api_link.rstrip('/')}/health"
         try:
-            response = requests.get(self.api_link + "health", timeout=1)
-            return response.status_code == 200
-        except requests.RequestException:
-            return False
+            response = requests.get(health_url, timeout=HEALTH_TIMEOUT_SEC)
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException as exc:
+            logger.error(
+                "Embedding server health check failed at %s: %s", health_url, exc)
+            raise ZivServerUnavailable(
+                f"Embedding server is unreachable at {self.api_link}."
+            ) from exc
 
-    def _load_manifest(self, manifest_path: str) -> dict[str, Any]:
-        """Load cache manifest or return a default one."""
-        if not os.path.exists(manifest_path):
-            return {"dtype": "float32", "dim": self.dim, "items": {}}
-        with open(manifest_path, encoding="utf-8") as f:
-            return json.load(f)
+        model_status = payload.get("model_status")
+        if model_status != "Ready":
+            logger.warning(
+                "Server reachable, but model status is '%s'.", model_status)
+            raise ZivServerUnavailable(
+                f"Embedding server model is not ready (status: {model_status})."
+            )
 
-    def _load_embeddings(self, embeddings_path: str) -> np.ndarray:
-        """Load existing embeddings or return an empty array."""
-        if not os.path.exists(embeddings_path):
-            return np.empty((0, self.dim), dtype=np.float32)
-        return np.load(embeddings_path)
+        server_model = payload.get("model_name")
+        server_dim = payload.get("model_dim")
 
-    def _save_manifest(self, manifest_path: str, manifest: dict[str, Any]) -> None:
-        """Persist the manifest to disk."""
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=4)
+        if server_model:
+            self.model_name = str(server_model)
 
-    def _save_embeddings(self, embeddings_path: str, embeddings: np.ndarray) -> None:
-        """Persist embeddings to disk."""
-        np.save(embeddings_path, embeddings.astype(np.float32))
+        if isinstance(server_dim, int) and server_dim > 0:
+            if self.dim is not None and self.dim != server_dim:
+                raise ZivError(
+                    f"Dimension mismatch: BuildIndex configured with dim={self.dim}, "
+                    f"but active server model '{self.model_name}' uses dim={server_dim}."
+                )
+            self.dim = server_dim
+        elif self.dim is None:
+            self.dim = 768
 
-    def _batched(self, items: list[dict[str, Any]], batch_size: int):
-        """Yield batches of chunk content strings."""
+        logger.debug(
+            "Connected to embedding server at %s (model=%s, dim=%d)",
+            self.api_link,
+            self.model_name,
+            self.dim,
+        )
+
+    # ==== Cache Persistence & Model-Switch Detection ====================
+
+    def _default_manifest(self) -> dict[str, Any]:
+        return {
+            "dtype": "float32",
+            "model": self.model_name,
+            "dim": self.dim,
+            "items": {},
+        }
+
+    @staticmethod
+    def _read_previous_index_meta(out_path: Path) -> tuple[str | None, int | None]:
+        """Read model and dim from an existing id_map.json if present."""
+        id_map_path = out_path / ID_MAP_FILENAME
+        if not id_map_path.exists():
+            return None, None
+        try:
+            raw = json.loads(id_map_path.read_text(encoding="utf-8"))
+            meta = raw.get("_meta", {})
+            prev_model = str(meta.get("model") or "") or None
+            prev_dim = int(meta["dim"]) if meta.get("dim") else None
+            return prev_model, prev_dim
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None, None
+
+    def _load_cache(
+        self,
+        out_path: Path,
+        manifest_path: Path,
+        embeddings_path: Path,
+    ) -> tuple[dict[str, Any], np.ndarray, str | None]:
+        """
+        Load and validate cached manifest and embeddings.
+
+        If the active server model or dimension differs from the cached embeddings
+        or existing index, discards the cache so all chunks are re-embedded cleanly.
+        Returns (manifest, embeddings, invalidation_reason).
+        """
+        assert self.dim is not None
+        empty_embeddings = np.empty((0, self.dim), dtype=np.float32)
+
+        # Guard against switching models since the last index build
+        prev_model, prev_dim = self._read_previous_index_meta(out_path)
+        if prev_dim is not None and prev_dim != self.dim:
+            reason = (
+                f"Index dimension changed ({prev_dim}d -> {self.dim}d); "
+                "discarding cache for full rebuild."
+            )
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        if (
+            prev_model
+            and self.model_name != "unknown"
+            and prev_model != self.model_name
+        ):
+            reason = (
+                f"Embedding model switched ('{prev_model}' -> '{self.model_name}'); "
+                "discarding cache for full rebuild."
+            )
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        if not manifest_path.exists() or not embeddings_path.exists():
+            logger.debug(
+                "No complete embedding cache found; starting fresh cache.")
+            return self._default_manifest(), empty_embeddings, None
+
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            embeddings = np.load(embeddings_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            reason = f"Corrupt embedding cache ({exc}); rebuilding full cache."
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("items"), dict):
+            reason = "Malformed cache manifest structure; rebuilding full cache."
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        cached_dim = manifest.get("dim")
+        cached_model = manifest.get("model")
+
+        if cached_dim != self.dim:
+            reason = (
+                f"Cache dimension mismatch ({cached_dim}d -> {self.dim}d); "
+                "discarding cache for full rebuild."
+            )
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        if (
+            cached_model
+            and self.model_name != "unknown"
+            and cached_model != self.model_name
+        ):
+            reason = (
+                f"Cache model mismatch ('{cached_model}' -> '{self.model_name}'); "
+                "discarding cache for full rebuild."
+            )
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        if embeddings.ndim != 2 or embeddings.shape[1] != self.dim:
+            reason = (
+                f"Cached embeddings shape {embeddings.shape} incompatible with {self.dim}d; "
+                "rebuilding full cache."
+            )
+            logger.warning(reason)
+            return self._default_manifest(), empty_embeddings, reason
+
+        return manifest, embeddings.astype(np.float32, copy=False), None
+
+    def _save_manifest(self, manifest_path: Path, manifest: dict[str, Any]) -> None:
+        """Atomically persist the cache manifest to disk."""
+        temp_path = manifest_path.with_suffix(".tmp")
+        temp_path.write_text(
+            json.dumps(manifest, indent=4, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        temp_path.replace(manifest_path)
+
+    def _save_embeddings(self, embeddings_path: Path, embeddings: np.ndarray) -> None:
+        """Atomically persist the float32 embedding matrix to disk."""
+        temp_path = embeddings_path.with_name(
+            f"{embeddings_path.stem}.tmp.npy")
+        np.save(temp_path, embeddings.astype(np.float32, copy=False))
+        temp_path.replace(embeddings_path)
+
+    # ==== Embedding Generation ====================
+
+    @staticmethod
+    def _batched(items: list[Chunk], batch_size: int) -> Iterator[list[str]]:
+        """Yield batches of chunk text strings."""
         for i in range(0, len(items), batch_size):
             yield [item["content"] for item in items[i: i + batch_size]]
 
     def _embed_chunks(
         self,
-        chunks: list[dict[str, Any]],
+        chunks: list[Chunk],
         batch_size: int,
         progress: Progress | None = None,
-        task_id: Any | None = None,
-    ) -> np.ndarray | None:
-        """Embed a list of chunks and return a float32 matrix or None on error."""
+        task_id: TaskID | None = None,
+    ) -> np.ndarray:
+        """Send chunk batches to the local embedding server and return a float32 matrix."""
+        assert self.dim is not None
         if not chunks:
             return np.empty((0, self.dim), dtype=np.float32)
 
-        if not self.__is_server_ready():
-            console.print(
-                "[bold red]❌ Embedding server not reachable.[/bold red]")
-            logger.error("index build failed: embedding server unreachable")
-            raise ServerUnavailable("Embedding server is not running")
+        if self.api_link is None:
+            raise ZivServerUnavailable("Embedding server URL is unavailable.")
 
-        url = f"{self.api_link}encode-chunks"
-
+        encode_url = f"{self.api_link.rstrip('/')}/encode-chunks"
         output = np.empty((len(chunks), self.dim), dtype=np.float32)
         idx = 0
 
         try:
             for batch in self._batched(chunks, batch_size):
                 response = requests.post(
-                    url,
+                    encode_url,
                     json={"chunks": batch},
-                    timeout=(10.0, 120.0),  # connect + read
+                    timeout=ENCODE_TIMEOUT,
                 )
                 response.raise_for_status()
                 batch_embeddings = np.asarray(
                     response.json(), dtype=np.float32)
 
-                n = len(batch_embeddings)
-                output[idx: idx + n] = batch_embeddings
-                idx += n
+                if batch_embeddings.ndim != 2 or batch_embeddings.shape != (len(batch), self.dim):
+                    raise ZivError(
+                        f"Unexpected embedding shape {batch_embeddings.shape} "
+                        f"(expected ({len(batch)}, {self.dim}))."
+                    )
+
+                count = len(batch_embeddings)
+                output[idx: idx + count] = batch_embeddings
+                idx += count
 
                 if progress is not None and task_id is not None:
                     progress.advance(task_id, 1)
 
             return output
 
-        except Exception as e:
-            logger.exception("Unexpected error during embedding generation")
-            console.print(
-                f"[bold red]❌ Failed to generate embeddings:[/bold red] {e}")
-            return None
+        except requests.ConnectionError as exc:
+            logger.error(
+                "Lost connection to embedding server during indexing: %s", exc)
+            raise ZivServerUnavailable(
+                "Lost connection to the embedding server while encoding chunks."
+            ) from exc
+        except requests.Timeout as exc:
+            logger.error("Embedding request timed out after %ss",
+                         ENCODE_TIMEOUT[1])
+            raise ZivError(
+                "Embedding server timed out. Try lowering --batch-size."
+            ) from exc
+        except requests.HTTPError as exc:
+            detail = ""
+            if exc.response is not None:
+                detail = f" (HTTP {exc.response.status_code}: {exc.response.text})"
+            logger.error("Embedding server returned an error%s", detail)
+            raise ZivError(f"Embedding request failed{detail}") from exc
+
+    # ==== Pipeline Entry Point ====================
 
     def build_index(
         self,
-        root_path: str,
-        output_dir: str = ".ziv",
+        root_path: str | Path,
+        output_dir: str | Path = ".ziv",
         extensions: set[str] | None = None,
         batch_size: int = 32,
-    ) -> None:
+    ) -> IndexBuildResult | None:
         """
-        Build the semantic index of a codebase.
+        Build or update the semantic index of a codebase.
 
-        Loads files, chunks them, caches computed embeddings, and builds a FAISS index.
+        Discovers source files, splits them into overlapping chunks, reuses cached
+        embeddings when the model matches (or performs a full re-embed on model switch),
+        builds a FAISS index, and updates index_config.json.
         """
         if extensions is None:
             extensions = {".py"}
 
+        self._verify_server()
+        assert self.dim is not None
+
         start_time = time.monotonic()
-        absolute_path = os.path.realpath(root_path)
+        root = Path(root_path).resolve()
+        out_path = Path(output_dir)
+
+        logger.info(
+            "Starting index build (root=%s, output=%s, model=%s, dim=%d, batch_size=%d)",
+            root,
+            out_path,
+            self.model_name,
+            self.dim,
+            batch_size,
+        )
 
         console.print(
             Panel(
-                f"[bold cyan]ziv[/bold cyan]  ·  Building codebase index\n[dim]{absolute_path}[/dim]",
+                f"[bold cyan]ziv[/bold cyan]  ·  Building codebase index\n"
+                f"[dim]Target:[/dim] {root}\n"
+                f"[dim]Model:[/dim]  [cyan]{self.model_name}[/cyan] ([yellow]{self.dim}d[/yellow])",
                 border_style="cyan",
+                box=box.ROUNDED,
                 padding=(0, 2),
                 expand=False,
             )
         )
 
-        try:
-            with _make_progress() as progress:
-                # ── Scan files ────────────────────────────────────────────────────────
-                t = progress.add_task("[cyan]Scanning files...", total=None)
-                logger.info("Scanning directory: %s", root_path)
-                files = load_files_from_directory(root_path, extensions)
-                progress.update(
-                    t,
-                    description=f"[green]✓ Found {len(files)} files[/green]",
-                    total=1,
-                    completed=1,
-                )
+        with _make_progress() as progress:
+            # ── 1. Scan files ────────────────────────────────────────────────
+            scan_task = progress.add_task(
+                "[cyan]Scanning files...", total=None)
+            with self._stage("file_loading"):
+                try:
+                    files = load_files_from_directory(root, extensions)
+                except ValueError as exc:
+                    raise ZivError(str(exc)) from exc
 
-                # ── Chunk files ───────────────────────────────────────────────────────
-                t = progress.add_task("[cyan]Chunking files...", total=None)
-                logger.info(
-                    "Splitting %d files into manageable chunks", len(files))
+            if self.telemetry is not None:
+                self.telemetry.total_files(len(files))
+
+            progress.update(
+                scan_task,
+                description=f"[green]✔ Found {len(files)} file(s)[/green]",
+                total=1,
+                completed=1,
+            )
+
+            # ── 2. Chunk files ───────────────────────────────────────────────
+            chunk_task = progress.add_task(
+                "[cyan]Chunking files...", total=None)
+            with self._stage("chunking"):
                 all_chunks = chunk_directory(files)
-                progress.update(
-                    t,
-                    description=f"[green]✓ Created {len(all_chunks)} chunks[/green]",
-                    total=1,
-                    completed=1,
+
+            if self.telemetry is not None:
+                self.telemetry.total_chunks = len(all_chunks)
+
+            progress.update(
+                chunk_task,
+                description=f"[green]✔ Created {len(all_chunks)} chunk(s)[/green]",
+                total=1,
+                completed=1,
+            )
+
+            if not all_chunks:
+                print_warning(
+                    f"No indexable source chunks found under [cyan]{root}[/cyan].",
+                    title="Nothing to Index",
+                    hint="Verify the directory path or supported file extensions.",
                 )
+                return None
 
-                if not all_chunks:
-                    console.print("[bold green]Nothing to build!")
-                    return
+            # ── 3. Cache inspection (invalidates automatically on model switch)
+            cache_task = progress.add_task(
+                "[cyan]Checking embedding cache...", total=None)
+            cache_dir = out_path / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
 
-                # ── Cache setup ───────────────────────────────────────────────────────
-                t = progress.add_task("[cyan]Checking cache...", total=None)
-                cache_dir = os.path.join(output_dir, "cache")
-                os.makedirs(cache_dir, exist_ok=True)
+            manifest_path = cache_dir / "cache_manifest.json"
+            embeddings_path = cache_dir / "embeddings.npy"
 
-                manifest_path = os.path.join(cache_dir, "cache_manifest.json")
-                embeddings_path = os.path.join(cache_dir, "embeddings.npy")
+            manifest, embeddings, reset_reason = self._load_cache(
+                out_path, manifest_path, embeddings_path
+            )
 
-                manifest = self._load_manifest(manifest_path)
-                embeddings = self._load_embeddings(embeddings_path)
+            new_chunks = [c for c in all_chunks if c["id"]
+                          not in manifest["items"]]
+            cached_count = len(all_chunks) - len(new_chunks)
 
-                new_chunks = [c for c in all_chunks if c["id"]
-                              not in manifest["items"]]
-                cached_count = len(all_chunks) - len(new_chunks)
+            if reset_reason:
                 progress.update(
-                    t,
+                    cache_task,
                     description=(
-                        f"[green]✓ Cache  [dim]{cached_count} hit · {len(new_chunks)} new[/dim]"
+                        f"[yellow]⚠ Full re-index[/yellow] "
+                        f"[dim](model switched — embedding all {len(new_chunks)} chunks)[/dim]"
                     ),
                     total=1,
                     completed=1,
                 )
-                logger.info("Calling API to generate embeddings")
+            else:
+                progress.update(
+                    cache_task,
+                    description=(
+                        f"[green]✔ Cache checked[/green] "
+                        f"[dim]({cached_count} hit · {len(new_chunks)} new)[/dim]"
+                    ),
+                    total=1,
+                    completed=1,
+                )
 
-                # ── Embed new chunks ──────────────────────────────────────────────────
+            logger.info(
+                "Cache inspection: %d hit(s), %d chunk(s) to embed (reset=%s).",
+                cached_count,
+                len(new_chunks),
+                bool(reset_reason),
+            )
+
+            # ── 4. Embed new chunks ──────────────────────────────────────────
+            with self._stage("embeddings and save cache"):
                 if new_chunks:
                     num_batches = math.ceil(len(new_chunks) / batch_size)
                     embed_task = progress.add_task(
-                        f"[cyan]Embedding [bold white]{len(new_chunks)}[/bold white] new chunks...",
+                        f"[cyan]Embedding [bold white]{len(new_chunks)}[/bold white] chunk(s)...",
                         total=num_batches,
                     )
 
-                    try:
-                        new_embeddings = self._embed_chunks(
-                            new_chunks, batch_size, progress, embed_task
-                        )
-                    except ServerUnavailable:
-                        raise
-
-                    if new_embeddings is None:
-                        console.print(
-                            "[bold red]❌ Embedding failed. Aborting.[/bold red]")
-                        return
+                    new_embeddings = self._embed_chunks(
+                        new_chunks, batch_size, progress, embed_task
+                    )
 
                     progress.update(
                         embed_task,
-                        description=f"[green]✓ Embedded {len(new_chunks)} chunks[/green]",
+                        description=f"[green]✔ Embedded {len(new_chunks)} chunk(s)[/green]",
                     )
 
                     start_row = len(embeddings) if embeddings.size > 0 else 0
                     for i, chunk in enumerate(new_chunks):
                         manifest["items"][chunk["id"]] = {"row": start_row + i}
+                    manifest["model"] = self.model_name
+                    manifest["dim"] = self.dim
 
                     if embeddings.size == 0:
                         embeddings = new_embeddings
                     else:
                         embeddings = np.concatenate(
-                            [embeddings, new_embeddings], axis=0, dtype=np.float32
-                        )
+                            [embeddings, new_embeddings], axis=0
+                        ).astype(np.float32, copy=False)
 
                     self._save_manifest(manifest_path, manifest)
                     self._save_embeddings(embeddings_path, embeddings)
-
+                    logger.debug(
+                        "Saved updated embedding cache to %s", cache_dir)
                 else:
-                    t = progress.add_task(
-                        "[dim]All chunks cached — skipping embedding[/dim]", total=1
+                    skip_task = progress.add_task(
+                        "[dim]✔ All chunks cached — skipping embedding[/dim]",
+                        total=1,
                     )
-                    progress.advance(t)
+                    progress.advance(skip_task)
 
-                # ── Build FAISS index ─────────────────────────────────────────────────
-                t = progress.add_task(
+            # ── 5. Build FAISS index ─────────────────────────────────────────
+            with self._stage("save_index"):
+                faiss_task = progress.add_task(
                     "[cyan]Building FAISS index...", total=None)
 
                 valid_indices: list[int] = []
@@ -277,9 +548,11 @@ class BuildIndex:
 
                 for chunk in all_chunks:
                     item = manifest["items"].get(chunk["id"])
-                    if item is None:
+                    if item is None or item["row"] >= len(embeddings):
                         logger.warning(
-                            "Missing embedding for chunk %s, skipping", chunk["id"])
+                            "Missing or out-of-range embedding for chunk %s; skipping.",
+                            chunk["id"],
+                        )
                         continue
 
                     valid_indices.append(item["row"])
@@ -295,60 +568,87 @@ class BuildIndex:
                     )
 
                 if not valid_indices:
-                    console.print(
-                        Panel(
-                            "[yellow]No valid chunks to index (possibly corrupted cache).[/yellow]",
-                            border_style="yellow",
-                            title="[bold]ziv[/bold]",
-                            expand=False,
-                        )
+                    raise ZivError(
+                        "No valid vectors remained after cache lookup. "
+                        f"Delete '{cache_dir}' and re-run 'ziv build-index'."
                     )
-                    return
 
                 final_embeddings = embeddings[valid_indices].astype(
                     np.float32, copy=False)
-                build_and_save(final_embeddings, metadata, output_dir)
+                build_and_save(
+                    final_embeddings,
+                    metadata,
+                    self.model_name,
+                    self.dim,
+                    out_path,
+                )
 
                 progress.update(
-                    t,
-                    description=f"[green]✓ FAISS index ready[/green]  [dim]({len(valid_indices)} vectors)[/dim]",
+                    faiss_task,
+                    description=(
+                        f"[green]✔ FAISS index ready[/green] "
+                        f"[dim]({len(valid_indices)} vectors)[/dim]"
+                    ),
                     total=1,
                     completed=1,
                 )
 
-                # ── Final summary ─────────────────────────────────────────────────────
-                elapsed = time.monotonic() - start_time
+        # ── 6. Persist project index metadata ────────────────────────────────
+        try:
+            index_config(
+                model=self.model_name,
+                dim=self.dim,
+                chunk_count=len(valid_indices),
+                file_count=len(files),
+            )
+        except ZivIndexNotFoundError as exc:
+            logger.debug("Skipped writing project index_config.json: %s", exc)
 
-                summary = Table(show_header=False, box=None, padding=(0, 2))
-                summary.add_column(style="dim")
-                summary.add_column(style="bold white")
-                summary.add_row("Total chunks", str(len(all_chunks)))
-                summary.add_row("Cached  (reused)", str(cached_count))
-                summary.add_row("Newly embedded", str(len(new_chunks)))
-                summary.add_row("Index saved to", str(output_dir))
-                summary.add_row("Time elapsed", f"{elapsed:.1f}s")
+        # ── 7. Summary output ────────────────────────────────────────────────
+        elapsed = time.monotonic() - start_time
 
-                console.print(
-                    Panel(
-                        summary,
-                        title="[bold green]✅ Index built successfully[/bold green]",
-                        border_style="green",
-                        padding=(0, 2),
-                        expand=False,
-                    )
-                )
+        summary = Table(show_header=False, box=None, padding=(0, 2))
+        summary.add_column(style="bold dim")
+        summary.add_column(style="bold white")
+        summary.add_row(
+            "Model", f"[cyan]{self.model_name}[/cyan] ([yellow]{self.dim}d[/yellow])")
+        summary.add_row("Files indexed", str(len(files)))
+        summary.add_row("Total chunks", str(len(all_chunks)))
+        summary.add_row("Cache hits", str(cached_count))
+        summary.add_row("Newly embedded", str(len(new_chunks)))
+        summary.add_row("Index output", f"[dim]{out_path.resolve()}[/dim]")
+        summary.add_row("Time elapsed", f"{elapsed:.2f}s")
 
-                logger.info(
-                    "Index build completed — %d total, %d new, %d cached, %.1fs",
-                    len(all_chunks),
-                    len(new_chunks),
-                    cached_count,
-                    elapsed,
-                )
+        console.print(
+            Panel(
+                summary,
+                title="[bold green]✔ Index Built Successfully[/bold green]",
+                title_align="left",
+                border_style="green",
+                box=box.ROUNDED,
+                padding=(0, 2),
+                expand=False,
+            )
+        )
 
-        except ServerUnavailable:
-            console.clear()
-            console.print("[red]❌ Embedding server not reachable.[/red]")
-            console.print(
-                "[white]Start server with [cyan]`ziv start`[/cyan] first.[/white]")
-            return
+        logger.info(
+            "Index build completed: %d files, %d chunks (%d cached, %d embedded) in %.2fs.",
+            len(files),
+            len(all_chunks),
+            cached_count,
+            len(new_chunks),
+            elapsed,
+        )
+
+        return IndexBuildResult(
+            root_path=root,
+            output_dir=out_path.resolve(),
+            model_name=self.model_name,
+            dim=self.dim,
+            total_files=len(files),
+            total_chunks=len(all_chunks),
+            cached_chunks=cached_count,
+            embedded_chunks=len(new_chunks),
+            indexed_vectors=len(valid_indices),
+            elapsed_sec=round(elapsed, 3),
+        )
