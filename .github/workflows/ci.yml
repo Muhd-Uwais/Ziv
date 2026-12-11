@@ -8,13 +8,52 @@ on:
   workflow_call:
 
 jobs:
-  test-matrix:
-    name: Python ${{ matrix.python-version }}
+  prepare-matrix:
+    name: Select Cross-OS Python Matrix
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+      cross_os_versions: ${{ steps.generate.outputs.cross_os_versions }}
+      linux_only_versions: ${{ steps.generate.outputs.linux_only_versions }}
+
+    steps:
+      - name: Randomly assign 2 versions to all OSes and 3 to Linux
+        id: generate
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import random
+
+          all_versions = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+          all_oses = ["ubuntu-latest", "windows-latest", "macos-latest"]
+
+          shuffled = all_versions.copy()
+          random.shuffle(shuffled)
+
+          cross_os = sorted(shuffled[:2])
+          linux_only = sorted(shuffled[2:])
+
+          include = []
+          for py in cross_os:
+              for os_name in all_oses:
+                  include.append({"os": os_name, "python-version": py})
+
+          for py in linux_only:
+              include.append({"os": "ubuntu-latest", "python-version": py})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps({'include': include})}\n")
+              fh.write(f"cross_os_versions={', '.join(cross_os)}\n")
+              fh.write(f"linux_only_versions={', '.join(linux_only)}\n")
+
+  test-matrix:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    needs: prepare-matrix
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -24,19 +63,31 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Check build, dependencies, CLI & tests
+      - name: Check build, dependencies, CLI & pytest
         id: check
+        shell: bash
         continue-on-error: true
+        env:
+          ZIV_HOME: ${{ runner.temp }}/ziv_ci_home
         run: |
+          REPORT_FILE="report-${{ matrix.os }}-${{ matrix.python-version }}.md"
           {
-            echo "### Python ${{ matrix.python-version }}"
+            echo "### ${{ matrix.os }} — Python \`${{ matrix.python-version }}\`"
+            echo "- **Operating System:** \`${{ matrix.os }}\`"
+            echo "- **Python Version:** \`${{ matrix.python-version }}\`"
 
-            if uv venv --python "${{ matrix.python-version }}" .venv > venv.log 2>&1 && source .venv/bin/activate; then
+            if uv venv --python "${{ matrix.python-version }}" .venv > venv.log 2>&1; then
               echo "- **Virtual Environment Setup:** ✅ Passed"
             else
               echo "- **Virtual Environment Setup:** ❌ Failed"
               echo '```text'; tail -n 35 venv.log; echo '```'
               exit 1
+            fi
+
+            if [ -d ".venv/Scripts" ]; then
+              VENV_BIN=".venv/Scripts"
+            else
+              VENV_BIN=".venv/bin"
             fi
 
             if uv build > build.log 2>&1; then
@@ -46,66 +97,88 @@ jobs:
               echo '```text'; tail -n 35 build.log; echo '```'
               exit 1
             fi
-            
-            if uv pip install dist/*.whl > install.log 2>&1; then
+
+            if uv pip install --python "$VENV_BIN/python" dist/*.whl pytest > install.log 2>&1; then
               echo "- **Wheel & Dependency Install:** ✅ Passed"
             else
               echo "- **Wheel & Dependency Install:** ❌ Failed"
               echo '```text'; tail -n 35 install.log; echo '```'
               exit 1
             fi
-            
-            if ziv --help > cli.log 2>&1; then
+
+            ZIV_VER=$("$VENV_BIN/python" -c "import importlib.metadata as m; print(m.version('ziv'))" 2>/dev/null || echo "unknown")
+            PY_EXACT=$("$VENV_BIN/python" -c "import platform; print(platform.python_version())" 2>/dev/null || echo "${{ matrix.python-version }}")
+            echo "- **Installed \`ziv\` Version:** \`$ZIV_VER\` (Runtime Python \`$PY_EXACT\`)"
+
+            if "$VENV_BIN/ziv" --help > cli.log 2>&1; then
               echo "- **CLI (\`ziv --help\`):** ✅ Passed"
             else
               echo "- **CLI (\`ziv --help\`):** ❌ Failed"
               echo '```text'; tail -n 35 cli.log; echo '```'
               exit 1
             fi
-          } > "report-${{ matrix.python-version }}.md"
 
-      - name: Upload per-version log
+            if "$VENV_BIN/pytest" -m "not smoke" -q > pytest.log 2>&1; then
+              PYTEST_SUMMARY=$(tail -n 1 pytest.log)
+              echo "- **Offline Test Suite (\`pytest -m \"not smoke\"\`):** ✅ Passed (\`$PYTEST_SUMMARY\`)"
+            else
+              echo "- **Offline Test Suite (\`pytest -m \"not smoke\"\`):** ❌ Failed"
+              echo '```text'; tail -n 50 pytest.log; echo '```'
+              exit 1
+            fi
+          } > "$REPORT_FILE"
+
+      - name: Upload per-job report
         uses: actions/upload-artifact@v7
         with:
-          name: report-${{ matrix.python-version }}
-          path: report-${{ matrix.python-version }}.md
+          name: report-${{ matrix.os }}-${{ matrix.python-version }}
+          path: report-${{ matrix.os }}-${{ matrix.python-version }}.md
           retention-days: 14
 
       - name: Enforce check outcome
         if: steps.check.outcome == 'failure'
+        shell: bash
         run: exit 1
 
   compatibility-report:
     name: Build Compatibility Report
     runs-on: ubuntu-latest
-    needs: test-matrix
+    needs: [prepare-matrix, test-matrix]
     if: always()
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download version reports
+      - name: Download job reports
         uses: actions/download-artifact@v8
         with:
           pattern: report-*
           merge-multiple: true
 
       - name: Compile compatibility-report.md
+        shell: bash
         run: |
           TOML_VER=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
           {
-            echo "# Ziv CI Compatibility Report"
-            echo "- **pyproject.toml(ziv) Version:** \`$TOML_VER\`"
-            echo "- **Git Ref:** \`${{ github.ref_name }}\`"
-            echo "- **Commit:** \`${{ github.sha }}\`"
-            echo "- **Matrix Result:** \`${{ needs.test-matrix.result }}\`"
+            echo "# Ziv CI Compatibility & Test Report"
             echo ""
-            for f in $(ls report-*.md | sort); do
+            echo "| Metadata | Value |"
+            echo "| :--- | :--- |"
+            echo "| **\`pyproject.toml\` Version** | \`$TOML_VER\` |"
+            echo "| **Git Ref** | \`${{ github.ref_name }}\` |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo "| **Cross-OS Python Versions (All OS)** | \`${{ needs.prepare-matrix.outputs.cross_os_versions }}\` |"
+            echo "| **Linux-Only Python Versions** | \`${{ needs.prepare-matrix.outputs.linux_only_versions }}\` |"
+            echo "| **Overall Matrix Result** | \`${{ needs.test-matrix.result }}\` |"
+            echo ""
+            echo "---"
+            echo ""
+            for f in $(ls report-*.md 2>/dev/null | sort); do
               cat "$f"
               echo ""
-            done  
+            done
           } > compatibility-report.md
-          cat compatibility-report.md >> $GITHUB_STEP_SUMMARY
+          cat compatibility-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload compatibility-report.md
         uses: actions/upload-artifact@v7
